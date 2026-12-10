@@ -79,12 +79,15 @@ SWEEP_RENOTIFY_SECONDS = 300  # 5-minute nag — sweep window is 16:00–16:25 S
 
 # Every subscription vault polled by both poll_mainnet_interval and daily_mainnet_check.
 # Adding a new chain/vault is a one-line addition here — nothing else needs touching.
+# Rows with no vault ID or asset ID are dropped (Mantle is optional and currently unused).
 SUBSCRIPTION_VAULTS = [
-    ("rAI",           RAI_VAULT_ACCOUNT_ID,         ASSET_ID,        CONTRACT_ADDRESS),
-    ("rSTR",          RSTR_VAULT_ACCOUNT_ID,        ASSET_ID,        RSTR_CONTRACT_ADDRESS),
-    ("rAIX",          RAIX_VAULT_ACCOUNT_ID,        ASSET_ID,        RAIX_CONTRACT_ADDRESS),
-    ("rAI (Mantle)",  RAI_MANTLE_VAULT_ACCOUNT_ID,  MANTLE_ASSET_ID, MANTLE_CONTRACT_ADDRESS),
-    ("rAIX (Mantle)", RAIX_MANTLE_VAULT_ACCOUNT_ID, MANTLE_ASSET_ID, MANTLE_CONTRACT_ADDRESS),
+    row for row in [
+        ("rAI",           RAI_VAULT_ACCOUNT_ID,         ASSET_ID,        CONTRACT_ADDRESS),
+        ("rSTR",          RSTR_VAULT_ACCOUNT_ID,        ASSET_ID,        RSTR_CONTRACT_ADDRESS),
+        ("rAIX",          RAIX_VAULT_ACCOUNT_ID,        ASSET_ID,        RAIX_CONTRACT_ADDRESS),
+        ("rAI (Mantle)",  RAI_MANTLE_VAULT_ACCOUNT_ID,  MANTLE_ASSET_ID, MANTLE_CONTRACT_ADDRESS),
+        ("rAIX (Mantle)", RAIX_MANTLE_VAULT_ACCOUNT_ID, MANTLE_ASSET_ID, MANTLE_CONTRACT_ADDRESS),
+    ] if row[1] and row[2]
 ]
 
 # Tx-hash explorer link varies by chain — keyed by Fireblocks assetId. Falls back to
