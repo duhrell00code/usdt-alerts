@@ -69,7 +69,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 RENOTIFY_SECONDS = 1800  # 30 minutes
-BURN_WATCH_HEAD_LAG_BLOCKS = 5  # stay behind the RPC head; see poll_burn_requests
+BURN_WATCH_HEAD_LAG_BLOCKS = 200  # ~90s; publicnode backends were seen 77 blocks apart (10 Dec 2026)
 SWEEP_RENOTIFY_SECONDS = 300  # 5-minute nag — sweep window is 16:00–16:25 SGT
 
 # Every subscription vault polled by both poll_mainnet_interval and daily_mainnet_check.
