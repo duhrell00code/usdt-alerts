@@ -21,6 +21,7 @@ from config import (
     CONTRACT_ADDRESS,
     RSTR_VAULT_ACCOUNT_ID,
     RSTR_CONTRACT_ADDRESS,
+    RSTR_REDEMPTION_CONTRACT_ADDRESS,
     RAI_REDEMPTION_VAULT_ACCOUNT_ID,
     RAI_REDEMPTION_ASSET_ID,
     RAI_REDEMPTION_CONTRACT_ADDRESS,
@@ -29,7 +30,23 @@ from config import (
     RAIX_REDEMPTION_VAULT_ACCOUNT_ID,
     RAIX_REDEMPTION_ASSET_ID,
     RAIX_REDEMPTION_CONTRACT_ADDRESS,
+    MANTLE_ASSET_ID,
+    MANTLE_CONTRACT_ADDRESS,
+    RAI_MANTLE_VAULT_ACCOUNT_ID,
+    RAIX_MANTLE_VAULT_ACCOUNT_ID,
     DUST_THRESHOLD_USDT,
+    BURN_WATCH_RPC_URL,
+    BURN_REMINDER_DAYS,
+    BURN_WATCH_LOOKBACK_BLOCKS,
+    BURN_WATCH_MAX_RANGE_BLOCKS,
+    BURN_RENOTIFY_SECONDS,
+    BAI_WRAPPER_CONTRACT,
+    BAI_WRAPPER_VAULT_ACCOUNT_ID,
+    BAIX_WRAPPER_CONTRACT,
+    BAIX_WRAPPER_VAULT_ACCOUNT_ID,
+    WRAPPER_RPC_URL,
+    WRAPPER_TRACE_LOOKBACK_BLOCKS,
+    WRAPPER_MAX_RANGE_BLOCKS,
     TESTNET_API_KEY,
     TESTNET_PRIVATE_KEY_PATH,
     TESTNET_VAULT_ACCOUNT_ID,
@@ -37,22 +54,45 @@ from config import (
     TESTNET_NOTIFICATIONS_ENABLED,
     POLL_INTERVAL_SECONDS,
     STATE_FILE,
-    NAV_VAULT_ID,
-    RAI_NAV_CONTRACT,
-    RSTR_NAV_CONTRACT,
-    RAIX_NAV_CONTRACT,
 )
-from fireblocks_client import load_sdk, get_incoming_transactions, get_vault_balance, get_nav_submissions
+from fireblocks_client import (
+    load_sdk,
+    get_incoming_transactions,
+    get_vault_balance,
+    get_current_block_number,
+    get_burn_requests,
+)
 from state import load_state, save_state
+from wrapper_trace import trace_sweep, get_sweep_from_receipt
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     level=logging.DEBUG,
 )
+# httpx logs full request URLs, which contain the Telegram bot token
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 RENOTIFY_SECONDS = 1800  # 30 minutes
 SWEEP_RENOTIFY_SECONDS = 300  # 5-minute nag — sweep window is 16:00–16:25 SGT
+
+# Every subscription vault polled by both poll_mainnet_interval and daily_mainnet_check.
+# Adding a new chain/vault is a one-line addition here — nothing else needs touching.
+SUBSCRIPTION_VAULTS = [
+    ("rAI",           RAI_VAULT_ACCOUNT_ID,         ASSET_ID,        CONTRACT_ADDRESS),
+    ("rSTR",          RSTR_VAULT_ACCOUNT_ID,        ASSET_ID,        RSTR_CONTRACT_ADDRESS),
+    ("rAIX",          RAIX_VAULT_ACCOUNT_ID,        ASSET_ID,        RAIX_CONTRACT_ADDRESS),
+    ("rAI (Mantle)",  RAI_MANTLE_VAULT_ACCOUNT_ID,  MANTLE_ASSET_ID, MANTLE_CONTRACT_ADDRESS),
+    ("rAIX (Mantle)", RAIX_MANTLE_VAULT_ACCOUNT_ID, MANTLE_ASSET_ID, MANTLE_CONTRACT_ADDRESS),
+]
+
+# Tx-hash explorer link varies by chain — keyed by Fireblocks assetId. Falls back to
+# BscScan, correct for every asset tracked before Mantle was added.
+EXPLORER_TX_URLS = {
+    MANTLE_ASSET_ID: "https://mantlescan.xyz/tx/",
+}
+DEFAULT_EXPLORER_TX_URL = "https://bscscan.com/tx/"
 
 
 def format_alert(tx: dict, category: Optional[str] = None, testnet: bool = False) -> str:
@@ -85,10 +125,89 @@ def format_alert(tx: dict, category: Optional[str] = None, testnet: bool = False
     if source_address:
         lines.append(f"Address: {source_address}")
     if tx_hash:
-        lines.append(f'Tx hash: <a href="https://bscscan.com/tx/{tx_hash}">{tx_hash}</a>')
+        explorer_url = EXPLORER_TX_URLS.get(tx.get("assetId"), DEFAULT_EXPLORER_TX_URL)
+        lines.append(f'Tx hash: <a href="{explorer_url}{tx_hash}">{tx_hash}</a>')
     lines.append(f"Fireblocks ID: {tx_id}")
     lines.append("@daryllty")
     return "\n".join(lines)
+
+
+# Wrapper-contract subscription vaults (bAI / bAIX) — USDT reaches the vault via a
+# sweep from the wrapper contract, so the Fireblocks source is the contract, not the
+# investor. Kept separate from SUBSCRIPTION_VAULTS because each inflow is verified
+# on-chain as a sweep and traced back to the investor deposit (wrapper_trace.py).
+WRAPPER_VAULTS = [
+    (label, vault_id, contract) for label, vault_id, contract in [
+        ("bAI",  BAI_WRAPPER_VAULT_ACCOUNT_ID,  BAI_WRAPPER_CONTRACT),
+        ("bAIX", BAIX_WRAPPER_VAULT_ACCOUNT_ID, BAIX_WRAPPER_CONTRACT),
+    ] if vault_id and contract
+]
+
+BSCSCAN_TX = "https://bscscan.com/tx/"
+BSCSCAN_ADDRESS = "https://bscscan.com/address/"
+
+
+def short_hex(value: str) -> str:
+    """0xfba3ed...7d2e -> 0xfba3...7d2e (display only; links keep the full value)."""
+    return f"{value[:6]}...{value[-4:]}" if value and len(value) > 12 else value
+
+
+def _link(url_prefix: str, value: str) -> str:
+    v = html.escape(value)
+    return f'<a href="{url_prefix}{v}">{html.escape(short_hex(value))}</a>'
+
+
+def format_wrapper_alert(tx: dict, label: str, trace: dict) -> str:
+    amount = html.escape(str(tx.get("amount", "?")))
+    asset = html.escape(tx.get("assetId", ""))
+    lines = [f"<b>{html.escape(label)} SUBSCRIPTIONS</b>", "💰 Incoming transfer received!", f"Amount:  {amount} {asset}"]
+    ts_ms = tx.get("createdAt") or tx.get("lastUpdated")
+    if ts_ms:
+        sgt = pytz.timezone("Asia/Singapore")
+        dt = datetime.datetime.fromtimestamp(ts_ms / 1000, tz=pytz.utc).astimezone(sgt)
+        lines.append(f"Date:    {dt.strftime('%d %b %Y %H:%M SGT')}")
+
+    deposits = trace["deposits"]
+    if trace.get("error") or not deposits:
+        reason = trace.get("error") or "no deposit matched the sweep amount"
+        lines.append(f"Investor: ⚠️ could not trace ({html.escape(reason)})")
+    elif len(deposits) == 1:
+        d = deposits[0]
+        lines.append(f"Investor: {_link(BSCSCAN_ADDRESS, d['sender'])}")
+        if d["receiver"] != d["sender"]:
+            lines.append(f"Minted to: {_link(BSCSCAN_ADDRESS, d['receiver'])}")
+        lines.append(f"Ref:     {html.escape(d['ref'])}")
+        lines.append(f"Deposit tx: {_link(BSCSCAN_TX, d['tx_hash'])}")
+    else:
+        lines.append(f"Batch of {len(deposits)} deposits (matched by summed amount):")
+        for d in deposits:
+            lines.append(
+                f"  {d['amount_raw'] / 1e18:,.2f} from {_link(BSCSCAN_ADDRESS, d['sender'])} "
+                f"({html.escape(d['ref'])}) {_link(BSCSCAN_TX, d['tx_hash'])}"
+            )
+
+    if tx.get("txHash"):
+        lines.append(f"Sweep tx: {_link(BSCSCAN_TX, tx['txHash'])}")
+    lines.append(f"Fireblocks ID: {html.escape(str(tx.get('id', '')))}")
+    lines.append("@daryllty")
+    return "\n".join(lines)
+
+
+def get_wrapper_inflows(sdk, vault_id: str, contract: str, after_ms: int) -> list[dict]:
+    """
+    Fireblocks USDT inflows to vault_id that are on-chain sweeps by `contract`.
+    Cheap check (one receipt per tx), no deposit tracing — used by the daily summary.
+    If the RPC is down the tx is kept rather than dropped, so the count errs high.
+    """
+    results = []
+    for tx in get_incoming_transactions(sdk, vault_id, ASSET_ID, after_ms, CONTRACT_ADDRESS, min_amount=DUST_THRESHOLD_USDT):
+        try:
+            if not get_sweep_from_receipt(tx.get("txHash", ""), contract):
+                continue
+        except Exception as e:
+            logger.error(f"Wrapper sweep check failed for {tx.get('id')}, counting it anyway: {e}")
+        results.append(tx)
+    return results
 
 
 def format_amount_table(txs: list[dict]) -> str:
@@ -169,9 +288,9 @@ async def poll_mainnet_interval(bot: Bot, sdk, state: dict) -> None:
     after_ms = state["interval_last_checked_ms"]
 
     vault_checks = [
-        (RAI_VAULT_ACCOUNT_ID,  ASSET_ID, CONTRACT_ADDRESS,  "SUBSCRIPTIONS"),
-        (RSTR_VAULT_ACCOUNT_ID, ASSET_ID, RSTR_CONTRACT_ADDRESS, "SUBSCRIPTIONS"),
-        (RAIX_VAULT_ACCOUNT_ID, ASSET_ID, RAIX_CONTRACT_ADDRESS, "SUBSCRIPTIONS"),
+        (vault_id, asset_id, contract_addr, "SUBSCRIPTIONS")
+        for _, vault_id, asset_id, contract_addr in SUBSCRIPTION_VAULTS
+    ] + [
         (RAI_REDEMPTION_VAULT_ACCOUNT_ID, RAI_REDEMPTION_ASSET_ID, RAI_REDEMPTION_CONTRACT_ADDRESS, "REDEMPTIONS"),
     ]
     if RAIX_REDEMPTION_ASSET_ID:
@@ -187,6 +306,22 @@ async def poll_mainnet_interval(bot: Bot, sdk, state: dict) -> None:
                 await send_alert_with_poll(bot, format_alert(tx, category=category), state)
             except TelegramError as e:
                 logger.error(f"Interval poll alert error for {tx.get('id')}: {e}")
+
+    for label, vault_id, contract in WRAPPER_VAULTS:
+        txs = get_incoming_transactions(sdk, vault_id, ASSET_ID, after_ms, CONTRACT_ADDRESS, min_amount=DUST_THRESHOLD_USDT)
+        for tx in txs:
+            trace = await asyncio.to_thread(
+                trace_sweep, tx.get("txHash", ""), contract, WRAPPER_RPC_URL,
+                WRAPPER_TRACE_LOOKBACK_BLOCKS, WRAPPER_MAX_RANGE_BLOCKS,
+            )
+            if trace["is_sweep"] is False:
+                logger.info(f"{label} wrapper: tx {tx.get('id')} is not a sweep by {contract}, skipping")
+                continue
+            logger.info(f"{label} wrapper: tx {tx.get('id')} traced, method={trace['method']}, deposits={len(trace['deposits'])}")
+            try:
+                await send_alert_with_poll(bot, format_wrapper_alert(tx, label, trace), state)
+            except TelegramError as e:
+                logger.error(f"Wrapper alert error for {tx.get('id')}: {e}")
 
     state["interval_last_checked_ms"] = now_ms
     save_state(STATE_FILE, state)
@@ -238,24 +373,21 @@ async def check_unacknowledged_polls(bot: Bot, state: dict) -> None:
 
 async def daily_mainnet_check(bot: Bot, sdk, state: dict) -> None:
     now_ms = int(time.time() * 1000)
+    sub_after_ms = state["last_checked_ms"]
 
-    logger.info(f"Daily mainnet check — polling rAI subscription vault after {state['last_checked_ms']} ...")
-    rai_sub_txs = get_incoming_transactions(sdk, RAI_VAULT_ACCOUNT_ID, ASSET_ID, state["last_checked_ms"], CONTRACT_ADDRESS, min_amount=DUST_THRESHOLD_USDT)
-
-    logger.info(f"Daily mainnet check — polling rSTR subscription vault after {state['rstr_last_checked_ms']} ...")
-    rstr_sub_txs = get_incoming_transactions(sdk, RSTR_VAULT_ACCOUNT_ID, ASSET_ID, state["rstr_last_checked_ms"], RSTR_CONTRACT_ADDRESS, min_amount=DUST_THRESHOLD_USDT)
+    subscription_results = []  # (label, txs), one entry per SUBSCRIPTION_VAULTS row
+    for label, vault_id, asset_id, contract_addr in SUBSCRIPTION_VAULTS:
+        logger.info(f"Daily mainnet check — polling {label} subscription vault after {sub_after_ms} ...")
+        txs = get_incoming_transactions(sdk, vault_id, asset_id, sub_after_ms, contract_addr, min_amount=DUST_THRESHOLD_USDT)
+        subscription_results.append((label, txs))
+    for label, vault_id, contract in WRAPPER_VAULTS:
+        logger.info(f"Daily mainnet check — polling {label} wrapper vault after {sub_after_ms} ...")
+        subscription_results.append((label, get_wrapper_inflows(sdk, vault_id, contract, sub_after_ms)))
 
     logger.info(f"Daily mainnet check — polling rAI redemption vault after {state['rai_redemption_last_checked_ms']} ...")
     rai_redemption_txs = get_incoming_transactions(
         sdk, RAI_REDEMPTION_VAULT_ACCOUNT_ID, RAI_REDEMPTION_ASSET_ID,
         state["rai_redemption_last_checked_ms"], RAI_REDEMPTION_CONTRACT_ADDRESS,
-    )
-
-    logger.info(f"Daily mainnet check — polling rAIX subscription vault after {state['raix_last_checked_ms']} ...")
-    raix_sub_txs = get_incoming_transactions(
-        sdk, RAIX_VAULT_ACCOUNT_ID, ASSET_ID,
-        state["raix_last_checked_ms"], RAIX_CONTRACT_ADDRESS,
-        min_amount=DUST_THRESHOLD_USDT,
     )
 
     raix_redemption_txs = []
@@ -268,19 +400,17 @@ async def daily_mainnet_check(bot: Bot, sdk, state: dict) -> None:
     else:
         logger.info("Daily mainnet check — skipping rAIX redemption vault (RAIX_REDEMPTION_ASSET_ID not set)")
 
-    subscription_txs = rai_sub_txs + rstr_sub_txs + raix_sub_txs
+    subscription_txs = [tx for _, txs in subscription_results for tx in txs]
     redemption_txs = rai_redemption_txs + raix_redemption_txs
     if subscription_txs or redemption_txs:
+        sub_breakdown = ", ".join(f"{label}={len(txs)}" for label, txs in subscription_results)
         logger.info(
-            f"Found {len(subscription_txs)} subscription(s) "
-            f"(rAI={len(rai_sub_txs)}, rSTR={len(rstr_sub_txs)}), "
+            f"Found {len(subscription_txs)} subscription(s) ({sub_breakdown}), "
             f"{len(redemption_txs)} redemption(s) (rAI={len(rai_redemption_txs)})"
         )
 
     state["last_checked_ms"] = now_ms
-    state["rstr_last_checked_ms"] = now_ms
     state["rai_redemption_last_checked_ms"] = now_ms
-    state["raix_last_checked_ms"] = now_ms
     state["raix_redemption_last_checked_ms"] = now_ms
     save_state(STATE_FILE, state)
 
@@ -293,16 +423,19 @@ async def daily_mainnet_check(bot: Bot, sdk, state: dict) -> None:
             ]
             if subscription_txs:
                 sub_lines = []
-                total_amt = 0.0
-                asset = ""
-                for vault_label, txs in [("rAI", rai_sub_txs), ("rSTR", rstr_sub_txs), ("rAIX", raix_sub_txs)]:
+                # Keyed by assetId, not blended into one number — subscription vaults now
+                # span more than one stablecoin (USDT on BSC, USDT0 on Mantle), and summing
+                # different assets into a single total would misrepresent the amount.
+                asset_totals: dict[str, float] = {}
+                for vault_label, txs in subscription_results:
                     if txs:
                         vault_total = sum(float(tx.get("amount") or 0) for tx in txs)
                         asset = html.escape(txs[0].get("assetId", ""))
-                        total_amt += vault_total
+                        asset_totals[asset] = asset_totals.get(asset, 0.0) + vault_total
                         sub_lines.append(f"  {vault_label}: {vault_total:,.2f} {asset}")
                 sub_lines.append(f"  {'─' * 22}")
-                sub_lines.append(f"  <b>Total: {total_amt:,.2f} {asset}</b>")
+                for asset, total_amt in asset_totals.items():
+                    sub_lines.append(f"  <b>Total ({asset}): {total_amt:,.2f}</b>")
                 parts.append("<b>SUBSCRIPTIONS</b>\n" + "\n".join(sub_lines))
             if redemption_txs:
                 parts.append(f"<b>REDEMPTIONS</b>\n{format_amount_table(redemption_txs)}")
@@ -341,88 +474,82 @@ async def send_sweep_reminder(bot: Bot, sdk, state: dict) -> None:
         logger.error(f"Failed to send sweep reminder: {e}")
 
 
-NAV_CONTRACTS = {
-    addr: name
-    for addr, name in [
-        (RAI_NAV_CONTRACT, "rAI"),
-        (RSTR_NAV_CONTRACT, "rSTR"),
-        (RAIX_NAV_CONTRACT, "rAIX"),
-    ]
-    if addr
+# Redemptions start with an investor calling requestBurn() directly on the asset's
+# FundController contract on BSC — never touches a Fireblocks vault, so it has to be
+# watched on-chain rather than via Fireblocks. Unset addresses are skipped, so adding
+# another asset later is a config-only change.
+BURN_WATCH_CONTRACTS = {
+    label: addr for label, addr in [
+        ("rAI", RAI_REDEMPTION_CONTRACT_ADDRESS),
+        ("rSTR", RSTR_REDEMPTION_CONTRACT_ADDRESS),
+        ("rAIX", RAIX_REDEMPTION_CONTRACT_ADDRESS),
+    ] if addr
 }
 
 
-async def send_nav_alert(bot: Bot, fund_name: str, tx: dict) -> None:
-    sgt = pytz.timezone("Asia/Singapore")
-    time_str = datetime.datetime.now(tz=sgt).strftime("%-I:%M%p SGT").lower()
-    tx_hash = html.escape(tx.get("txHash", ""))
-    fb_id = html.escape(str(tx.get("id", "")))
+def format_burn_reminder(burn: dict, asset_label: str) -> str:
+    request_id = html.escape(str(burn.get("request_id", "")))
+    user = html.escape(burn.get("user", ""))
+    amount = html.escape(f"{burn.get('amount', 0):,.4f}")
+    tx_hash = html.escape(burn.get("tx_hash") or "")
+    days_elapsed = (int(time.time() * 1000) - burn["requested_at_ms"]) / 86_400_000
+
     lines = [
-        f"✅ <b>NAV submitted — {html.escape(fund_name)}</b>",
-        f"Confirmed on BSC at {time_str}.",
+        f"⏳ {html.escape(asset_label)} redemption payout due — requested {days_elapsed:.1f} days ago",
+        f"Request ID: {request_id}",
+        f"Investor:   {user}",
+        f"Amount:     {amount} {html.escape(asset_label)}",
     ]
     if tx_hash:
-        lines.append(f'Tx: <a href="https://bscscan.com/tx/{tx_hash}">{tx_hash}</a>')
-    lines.append(f"Fireblocks ID: {fb_id}")
+        lines.append(f'Tx hash: <a href="https://bscscan.com/tx/{tx_hash}">{tx_hash}</a>')
     lines.append("@daryllty")
-    await bot.send_message(chat_id=CHAT_ID, text="\n".join(lines), parse_mode="HTML")
+    return "\n".join(lines)
 
 
-async def poll_nav_submissions(bot: Bot, sdk, nav_state: dict, scheduler) -> None:
-    sgt = pytz.timezone("Asia/Singapore")
-    now_sgt = datetime.datetime.now(tz=sgt)
+async def poll_burn_requests(bot: Bot, state: dict) -> None:
+    now_ms = int(time.time() * 1000)
+    deadline_ms = BURN_REMINDER_DAYS * 86_400_000
 
-    if now_sgt.hour >= 10:
-        try:
-            scheduler.remove_job("nav_poll")
-        except Exception:
-            pass
-        logger.info("NAV watch window closed (10:00AM SGT)")
+    head = get_current_block_number(BURN_WATCH_RPC_URL)
+    if head is None:
+        logger.error("Burn watch: could not reach BSC RPC, skipping this cycle")
         return
 
-    txs = get_nav_submissions(sdk, NAV_VAULT_ID, list(NAV_CONTRACTS.keys()), nav_state["since_ms"])
-    for tx in txs:
-        dest_addr = tx.get("destinationAddress", "")
-        if not dest_addr:
-            dest = tx.get("destination", {})
-            if dest.get("type") == "ONE_TIME_ADDRESS":
-                dest_addr = dest.get("oneTimeAddress", {}).get("address", "")
-        if not dest_addr:
-            dest_addr = (tx.get("extraParameters") or {}).get("contractAddress", "")
-        fund = NAV_CONTRACTS.get(dest_addr.lower())
-        if not fund or fund in nav_state["alerted"]:
+    for asset_label, contract in BURN_WATCH_CONTRACTS.items():
+        cursor = state["burn_watch_cursors"].get(contract)
+        if cursor is None:
+            cursor = max(head - BURN_WATCH_LOOKBACK_BLOCKS, 0)
+        cursor = min(cursor, head)
+
+        burns = get_burn_requests(
+            contract, cursor, to_block=head,
+            rpc_url=BURN_WATCH_RPC_URL, max_range_blocks=BURN_WATCH_MAX_RANGE_BLOCKS,
+        )
+        for burn in burns:
+            key = f"{contract}:{burn['request_id']}"
+            if key not in state["pending_burns"]:
+                state["pending_burns"][key] = {
+                    **burn, "contract": contract, "asset_label": asset_label, "alerted": False,
+                }
+                logger.info(f"Burn watch: new requestBurn detected — {asset_label} request {burn['request_id']}")
+
+        state["burn_watch_cursors"][contract] = head + 1
+
+    for key, burn in list(state["pending_burns"].items()):
+        if burn.get("alerted"):
             continue
-        try:
-            await send_nav_alert(bot, fund, tx)
-            nav_state["alerted"].add(fund)
-            logger.info(f"NAV alert sent for {fund}")
-        except TelegramError as e:
-            logger.error(f"Failed to send NAV alert for {fund}: {e}")
+        if now_ms - burn["requested_at_ms"] >= deadline_ms:
+            try:
+                await send_alert_with_poll(
+                    bot, format_burn_reminder(burn, burn["asset_label"]), state,
+                    renotify_seconds=BURN_RENOTIFY_SECONDS,
+                )
+                burn["alerted"] = True
+                logger.info(f"Burn watch: T+{BURN_REMINDER_DAYS}d reminder sent for {key}")
+            except TelegramError as e:
+                logger.error(f"Failed to send burn reminder for {key}: {e}")
 
-    if nav_state["alerted"] >= set(NAV_CONTRACTS.values()):
-        try:
-            scheduler.remove_job("nav_poll")
-        except Exception:
-            pass
-        logger.info("All NAV submissions confirmed — watch stopped")
-
-
-async def start_nav_watch(bot: Bot, sdk, nav_state: dict, scheduler) -> None:
-    # Always scan from 9:00AM SGT so restarts during the window don't miss earlier txs
-    sgt = pytz.timezone("Asia/Singapore")
-    window_start = datetime.datetime.now(tz=sgt).replace(hour=9, minute=0, second=0, microsecond=0)
-    nav_state["since_ms"] = int(window_start.timestamp() * 1000)
-    nav_state["alerted"] = set()
-    scheduler.add_job(
-        poll_nav_submissions,
-        "interval",
-        seconds=30,
-        kwargs={"bot": bot, "sdk": sdk, "nav_state": nav_state, "scheduler": scheduler},
-        id="nav_poll",
-        next_run_time=datetime.datetime.now(),
-        replace_existing=True,
-    )
-    logger.info("NAV watch started (9AM SGT — polling every 30s until 9:30AM)")
+    save_state(STATE_FILE, state)
 
 
 async def main():
@@ -432,6 +559,15 @@ async def main():
 
     sdk = load_sdk(FIREBLOCKS_API_KEY, FIREBLOCKS_PRIVATE_KEY_PATH)
     logger.info("Fireblocks mainnet SDK initialised")
+
+    # A wrapper vault that is also a plain subscription vault would alert twice per sweep.
+    plain_vault_ids = {str(v) for _, v, _, _ in SUBSCRIPTION_VAULTS}
+    for label, vault_id, contract in WRAPPER_VAULTS:
+        logger.info(f"Wrapper vault: {label} -> vault {vault_id}, contract {contract}")
+        if str(vault_id) in plain_vault_ids:
+            logger.warning(f"{label} wrapper vault {vault_id} is also in SUBSCRIPTION_VAULTS — sweeps will alert twice")
+    if not WRAPPER_VAULTS:
+        logger.info("Wrapper-vault poller disabled — no BAI/BAIX_WRAPPER_* pair configured")
 
     testnet_sdk = load_sdk(TESTNET_API_KEY, TESTNET_PRIVATE_KEY_PATH, env_var="TESTNET_FIREBLOCKS_PRIVATE_KEY")
     logger.info("Fireblocks testnet SDK initialised")
@@ -488,30 +624,23 @@ async def main():
         id="sweep_reminder",
     )
 
-    nav_state = {"since_ms": 0, "alerted": set()}
-    if NAV_VAULT_ID and NAV_CONTRACTS:
+    if BURN_WATCH_CONTRACTS:
         scheduler.add_job(
-            start_nav_watch,
-            CronTrigger(day_of_week="tue-sat", hour=9, minute=0, timezone=sgt),
-            kwargs={"bot": bot, "sdk": sdk, "nav_state": nav_state, "scheduler": scheduler},
-            id="nav_watch_start",
-            misfire_grace_time=1800,
+            poll_burn_requests,
+            "interval",
+            seconds=300,
+            kwargs={"bot": bot, "state": state},
+            id="burn_watch_poll",
+            next_run_time=datetime.datetime.now() + datetime.timedelta(seconds=20),
         )
-        logger.info(f"NAV watch registered for Tue-Sat 9:00AM SGT (vault {NAV_VAULT_ID}, {len(NAV_CONTRACTS)} contracts)")
     else:
-        logger.warning("NAV watch disabled — set NAV_VAULT_ID + NAV contract addresses in env")
+        logger.info("Burn-request watch disabled — no FundController contract addresses configured")
 
     scheduler.start()
 
-    # If the bot starts (or restarts) during the NAV watch window, kick off the poller immediately.
-    if NAV_VAULT_ID and NAV_CONTRACTS:
-        now_sgt = datetime.datetime.now(tz=sgt)
-        in_window = now_sgt.weekday() in (1, 2, 3, 4, 5) and now_sgt.hour == 9
-        if in_window:
-            logger.info("Started within NAV watch window — launching poller immediately")
-            await start_nav_watch(bot=bot, sdk=sdk, nav_state=nav_state, scheduler=scheduler)
     testnet_status = "enabled" if TESTNET_NOTIFICATIONS_ENABLED else "disabled"
-    logger.info(f"Running. Mainnet interval poll every 5min, daily check Mon-Fri 15:30 SGT, sweep reminder Mon-Fri 16:00 SGT, ack check every 5s. Testnet notifications: {testnet_status}.")
+    burn_watch_status = f"watching {', '.join(BURN_WATCH_CONTRACTS)}" if BURN_WATCH_CONTRACTS else "disabled"
+    logger.info(f"Running. Mainnet interval poll every 5min, daily check Mon-Fri 15:30 SGT, sweep reminder Mon-Fri 16:00 SGT, ack check every 5s, burn-request watch every 5min ({burn_watch_status}). Testnet notifications: {testnet_status}.")
 
     try:
         await asyncio.Event().wait()

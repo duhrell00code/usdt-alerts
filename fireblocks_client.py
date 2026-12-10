@@ -1,9 +1,23 @@
 import logging
 import os
 from typing import Optional
+import requests
 from fireblocks_sdk import FireblocksSDK, TRANSACTION_STATUS_COMPLETED
 
 logger = logging.getLogger(__name__)
+
+BSC_RPC_URL = "https://bsc-dataseed.binance.org/"
+
+# bsc-dataseed rejects eth_getLogs ("limit exceeded" even on tiny ranges) — use a
+# node that actually serves log queries for the burn-request watch.
+BURN_WATCH_RPC_URL = "https://bsc-rpc.publicnode.com"
+
+# keccak256("BurnRequested(uint256,address,uint256)"), derived via the standard
+# web3_sha3 JSON-RPC method (no crypto library needed):
+#   curl -d '{"jsonrpc":"2.0","method":"web3_sha3","params":[
+#     "0x4275726e5265717565737465642875696e743235362c616464726573732c75696e7432353629"
+#   ],"id":1}' <rpc_url>
+TOPIC0_BURN_REQUESTED = "0xe4bd43c7959b25450ce7ceede4aecc58a2ab721280fce18b00d58f0a6a19834c"
 
 
 def load_sdk(api_key: str, private_key_path: str, env_var: str = "FIREBLOCKS_PRIVATE_KEY") -> FireblocksSDK:
@@ -102,19 +116,159 @@ def get_nav_submissions(
 
     contract_set = {addr.lower() for addr in contract_addresses if addr}
     results = []
+    logger.info(f"NAV watch: checking {len(txs)} completed tx(s) from Fireblocks")
     for tx in txs:
-        if tx.get("txType") != "CONTRACT_CALL":
+        tx_op = tx.get("operation") or tx.get("txType", "")
+        logger.debug(f"  tx {tx.get('id')} op={tx_op!r} source={tx.get('source')} dest={tx.get('destination')}")
+        if tx_op != "CONTRACT_CALL":
             continue
         source = tx.get("source", {})
         if source.get("type") != "VAULT_ACCOUNT" or str(source.get("id")) != str(vault_id):
             continue
-        dest = tx.get("destination", {})
-        dest_addr = ""
-        if dest.get("type") == "ONE_TIME_ADDRESS":
-            dest_addr = dest.get("oneTimeAddress", {}).get("address", "")
+        dest_addr = tx.get("destinationAddress", "")
+        if not dest_addr:
+            dest = tx.get("destination", {})
+            if dest.get("type") == "ONE_TIME_ADDRESS":
+                dest_addr = dest.get("oneTimeAddress", {}).get("address", "")
         if not dest_addr:
             dest_addr = (tx.get("extraParameters") or {}).get("contractAddress", "")
-        if dest_addr.lower() in contract_set:
-            results.append(tx)
+        note = (tx.get("note") or "").lower()
+        logger.info(f"  CONTRACT_CALL from vault {vault_id} → {dest_addr!r} note={note!r}")
+        if dest_addr.lower() not in contract_set:
+            continue
+        if "nav" not in note:
+            logger.info(f"  skipping — note does not contain 'nav'")
+            continue
+        results.append(tx)
 
     return results
+
+
+def get_nav_value(tx_hash: str) -> Optional[float]:
+    """
+    Fetch the raw input data for tx_hash from a public BSC RPC node and decode
+    the single uint256 NAV parameter (18 decimals). Returns None on any failure
+    so callers can degrade gracefully (e.g. skip the NAV line in an alert).
+    """
+    if not tx_hash:
+        return None
+    try:
+        resp = requests.post(
+            BSC_RPC_URL,
+            json={
+                "jsonrpc": "2.0",
+                "method": "eth_getTransactionByHash",
+                "params": [tx_hash],
+                "id": 1,
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        result = resp.json().get("result")
+        if not result:
+            return None
+        input_data = result.get("input", "")
+        hex_data = input_data[2:] if input_data.startswith("0x") else input_data
+        param_hex = hex_data[8:8 + 64]
+        if len(param_hex) != 64:
+            return None
+        return int(param_hex, 16) / 1e18
+    except Exception as e:
+        logger.error(f"Failed to fetch/decode NAV value for tx {tx_hash}: {e}")
+        return None
+
+
+def get_current_block_number(rpc_url: str = BURN_WATCH_RPC_URL) -> Optional[int]:
+    """Return the current BSC block height, or None on any RPC error."""
+    try:
+        resp = requests.post(
+            rpc_url,
+            json={"jsonrpc": "2.0", "method": "eth_blockNumber", "params": [], "id": 1},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        result = resp.json().get("result")
+        return int(result, 16) if result else None
+    except Exception as e:
+        logger.error(f"Failed to fetch current BSC block number: {e}")
+        return None
+
+
+def _rpc_call(rpc_url: str, method: str, params: list) -> Optional[dict]:
+    resp = requests.post(
+        rpc_url,
+        json={"jsonrpc": "2.0", "method": method, "params": params, "id": 1},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    body = resp.json()
+    if "error" in body:
+        raise RuntimeError(f"{method} RPC error: {body['error']}")
+    return body.get("result")
+
+
+def get_burn_requests(
+    contract_address: str,
+    from_block: int,
+    to_block: Optional[int] = None,
+    rpc_url: str = BURN_WATCH_RPC_URL,
+    max_range_blocks: int = 2000,
+) -> list[dict]:
+    """
+    Return BurnRequested(uint256 indexed requestId, address indexed user,
+    uint256 burnAmount) events emitted by contract_address between from_block
+    and to_block (inclusive; to_block defaults to the current head), chunked
+    into windows of max_range_blocks since public RPC nodes reject wide
+    eth_getLogs ranges. Returns [] and logs on any RPC error, same contract as
+    get_incoming_transactions, rather than raising.
+    """
+    try:
+        if to_block is None:
+            to_block = get_current_block_number(rpc_url)
+            if to_block is None:
+                return []
+
+        block_timestamps: dict[int, int] = {}
+        results = []
+        start = from_block
+        while start <= to_block:
+            end = min(start + max_range_blocks - 1, to_block)
+            logs = _rpc_call(
+                rpc_url,
+                "eth_getLogs",
+                [{
+                    "address": contract_address,
+                    "topics": [TOPIC0_BURN_REQUESTED],
+                    "fromBlock": hex(start),
+                    "toBlock": hex(end),
+                }],
+            ) or []
+            for log in logs:
+                topics = log.get("topics", [])
+                if len(topics) < 3:
+                    continue
+                request_id = int(topics[1], 16)
+                user = "0x" + topics[2][-40:]
+                data = log.get("data", "0x")
+                amount = int(data, 16) / 1e18 if data and data != "0x" else 0.0
+                block_number = int(log["blockNumber"], 16)
+                if block_number not in block_timestamps:
+                    block = _rpc_call(rpc_url, "eth_getBlockByNumber", [hex(block_number), False])
+                    block_timestamps[block_number] = int(block["timestamp"], 16) * 1000 if block else None
+                requested_at_ms = block_timestamps[block_number]
+                if requested_at_ms is None:
+                    continue
+                results.append({
+                    "request_id": request_id,
+                    "user": user,
+                    "amount": amount,
+                    "tx_hash": log.get("transactionHash"),
+                    "block_number": block_number,
+                    "requested_at_ms": requested_at_ms,
+                })
+            start = end + 1
+
+        return results
+    except Exception as e:
+        logger.error(f"Failed to fetch burn requests for {contract_address}: {e}")
+        return []
