@@ -213,20 +213,21 @@ def get_burn_requests(
     to_block: Optional[int] = None,
     rpc_url: str = BURN_WATCH_RPC_URL,
     max_range_blocks: int = 2000,
-) -> list[dict]:
+) -> Optional[list[dict]]:
     """
     Return BurnRequested(uint256 indexed requestId, address indexed user,
     uint256 burnAmount) events emitted by contract_address between from_block
     and to_block (inclusive; to_block defaults to the current head), chunked
     into windows of max_range_blocks since public RPC nodes reject wide
-    eth_getLogs ranges. Returns [] and logs on any RPC error, same contract as
-    get_incoming_transactions, rather than raising.
+    eth_getLogs ranges. Returns None (and logs) on any RPC error, so the caller
+    can tell "no events" ([]) from "couldn't check" (None) and must not advance
+    its cursor past a range it never scanned.
     """
     try:
         if to_block is None:
             to_block = get_current_block_number(rpc_url)
             if to_block is None:
-                return []
+                return None
 
         block_timestamps: dict[int, int] = {}
         results = []
@@ -271,4 +272,4 @@ def get_burn_requests(
         return results
     except Exception as e:
         logger.error(f"Failed to fetch burn requests for {contract_address}: {e}")
-        return []
+        return None

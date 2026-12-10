@@ -32,6 +32,9 @@ for label, contract in CONTRACTS.items():
         contract, from_block, to_block=head,
         rpc_url=BURN_WATCH_RPC_URL, max_range_blocks=BURN_WATCH_MAX_RANGE_BLOCKS,
     )
+    if burns is None:
+        print("  RPC error — scan failed (see log)")
+        continue
     if not burns:
         print("  no BurnRequested events in range")
     for b in burns:

@@ -69,6 +69,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 RENOTIFY_SECONDS = 1800  # 30 minutes
+BURN_WATCH_HEAD_LAG_BLOCKS = 5  # stay behind the RPC head; see poll_burn_requests
 SWEEP_RENOTIFY_SECONDS = 300  # 5-minute nag — sweep window is 16:00–16:25 SGT
 
 # Every subscription vault polled by both poll_mainnet_interval and daily_mainnet_check.
@@ -432,17 +433,26 @@ async def poll_burn_requests(bot: Bot, state: dict) -> None:
     if head is None:
         logger.error("Burn watch: could not reach BSC RPC, skipping this cycle")
         return
+    # The RPC URL load-balances across nodes that can trail each other by a few
+    # blocks; scanning up to the reported head can hit "beyond current head".
+    safe_head = head - BURN_WATCH_HEAD_LAG_BLOCKS
 
     for asset_label, contract in BURN_WATCH_CONTRACTS.items():
         cursor = state["burn_watch_cursors"].get(contract)
         if cursor is None:
-            cursor = max(head - BURN_WATCH_LOOKBACK_BLOCKS, 0)
-        cursor = min(cursor, head)
+            cursor = max(safe_head - BURN_WATCH_LOOKBACK_BLOCKS, 0)
+        if cursor > safe_head:
+            continue  # nothing new yet
 
         burns = get_burn_requests(
-            contract, cursor, to_block=head,
+            contract, cursor, to_block=safe_head,
             rpc_url=BURN_WATCH_RPC_URL, max_range_blocks=BURN_WATCH_MAX_RANGE_BLOCKS,
         )
+        if burns is None:
+            # Scan failed: keep (or seed) the cursor so the same range is retried next cycle.
+            state["burn_watch_cursors"][contract] = cursor
+            logger.warning(f"Burn watch: {asset_label} scan failed, will retry from block {cursor}")
+            continue
         for burn in burns:
             key = f"{contract}:{burn['request_id']}"
             if key not in state["pending_burns"]:
@@ -451,7 +461,7 @@ async def poll_burn_requests(bot: Bot, state: dict) -> None:
                 }
                 logger.info(f"Burn watch: new requestBurn detected — {asset_label} request {burn['request_id']}")
 
-        state["burn_watch_cursors"][contract] = head + 1
+        state["burn_watch_cursors"][contract] = safe_head + 1
 
     for key, burn in list(state["pending_burns"].items()):
         if burn.get("alerted"):
