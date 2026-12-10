@@ -55,18 +55,16 @@ BURN_WATCH_LOOKBACK_BLOCKS = int(os.getenv("BURN_WATCH_LOOKBACK_BLOCKS", "1500")
 BURN_WATCH_MAX_RANGE_BLOCKS = int(os.getenv("BURN_WATCH_MAX_RANGE_BLOCKS", "2000"))
 BURN_RENOTIFY_SECONDS = int(os.getenv("BURN_RENOTIFY_SECONDS", str(4 * 3600)))
 
-# Wrapper-contract subscription vaults (bAI / bAIX). Investors deposit USDT into
-# the wrapper contract; Fireblocks then calls it to sweep the USDT into the vault.
-# The poller watches the vault via Fireblocks and traces each sweep back to the
-# investor deposit on-chain (see wrapper_trace.py). A token is skipped unless both
-# its contract and vault ID are set. Both tokens may share one vault.
+# bAI / bAIX wrapper contracts and receiving vaults (29 / 33). Read by
+# ascent_report.py (via env); wrapper_trace.py is for on-demand investigations only.
 BAI_WRAPPER_CONTRACT = os.getenv("BAI_WRAPPER_CONTRACT", "").lower() or None
 BAI_WRAPPER_VAULT_ACCOUNT_ID = os.getenv("BAI_WRAPPER_VAULT_ACCOUNT_ID")
 BAIX_WRAPPER_CONTRACT = os.getenv("BAIX_WRAPPER_CONTRACT", "").lower() or None
 BAIX_WRAPPER_VAULT_ACCOUNT_ID = os.getenv("BAIX_WRAPPER_VAULT_ACCOUNT_ID")
-WRAPPER_RPC_URL = os.getenv("WRAPPER_RPC_URL", BURN_WATCH_RPC_URL)
-WRAPPER_TRACE_LOOKBACK_BLOCKS = int(os.getenv("WRAPPER_TRACE_LOOKBACK_BLOCKS", "20000"))  # ~2.5h on BSC
-WRAPPER_MAX_RANGE_BLOCKS = int(os.getenv("WRAPPER_MAX_RANGE_BLOCKS", "5000"))  # publicnode caps eth_getLogs at 10k
+
+# Ascent daily report (ascent_report.py): Mon-Fri 16:05 SGT, DM'd to this chat.
+# Unset = job disabled. Operator vaults (37/38) default inside ascent_report.py.
+REPORT_DM_CHAT_ID = os.getenv("REPORT_DM_CHAT_ID")
 
 # NAV submission monitoring — contract call from Vault 3 to each fund's NAV contract
 NAV_VAULT_ID = os.getenv("NAV_VAULT_ID")

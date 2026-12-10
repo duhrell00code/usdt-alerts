@@ -40,13 +40,7 @@ from config import (
     BURN_WATCH_LOOKBACK_BLOCKS,
     BURN_WATCH_MAX_RANGE_BLOCKS,
     BURN_RENOTIFY_SECONDS,
-    BAI_WRAPPER_CONTRACT,
-    BAI_WRAPPER_VAULT_ACCOUNT_ID,
-    BAIX_WRAPPER_CONTRACT,
-    BAIX_WRAPPER_VAULT_ACCOUNT_ID,
-    WRAPPER_RPC_URL,
-    WRAPPER_TRACE_LOOKBACK_BLOCKS,
-    WRAPPER_MAX_RANGE_BLOCKS,
+    REPORT_DM_CHAT_ID,
     TESTNET_API_KEY,
     TESTNET_PRIVATE_KEY_PATH,
     TESTNET_VAULT_ACCOUNT_ID,
@@ -63,7 +57,7 @@ from fireblocks_client import (
     get_burn_requests,
 )
 from state import load_state, save_state
-from wrapper_trace import trace_sweep, get_sweep_from_receipt
+from ascent_report import send_report as send_ascent_report
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -133,84 +127,6 @@ def format_alert(tx: dict, category: Optional[str] = None, testnet: bool = False
     lines.append(f"Fireblocks ID: {tx_id}")
     lines.append("@daryllty")
     return "\n".join(lines)
-
-
-# Wrapper-contract subscription vaults (bAI / bAIX) — USDT reaches the vault via a
-# sweep from the wrapper contract, so the Fireblocks source is the contract, not the
-# investor. Kept separate from SUBSCRIPTION_VAULTS because each inflow is verified
-# on-chain as a sweep and traced back to the investor deposit (wrapper_trace.py).
-WRAPPER_VAULTS = [
-    (label, vault_id, contract) for label, vault_id, contract in [
-        ("bAI",  BAI_WRAPPER_VAULT_ACCOUNT_ID,  BAI_WRAPPER_CONTRACT),
-        ("bAIX", BAIX_WRAPPER_VAULT_ACCOUNT_ID, BAIX_WRAPPER_CONTRACT),
-    ] if vault_id and contract
-]
-
-BSCSCAN_TX = "https://bscscan.com/tx/"
-BSCSCAN_ADDRESS = "https://bscscan.com/address/"
-
-
-def short_hex(value: str) -> str:
-    """0xfba3ed...7d2e -> 0xfba3...7d2e (display only; links keep the full value)."""
-    return f"{value[:6]}...{value[-4:]}" if value and len(value) > 12 else value
-
-
-def _link(url_prefix: str, value: str) -> str:
-    v = html.escape(value)
-    return f'<a href="{url_prefix}{v}">{html.escape(short_hex(value))}</a>'
-
-
-def format_wrapper_alert(tx: dict, label: str, trace: dict) -> str:
-    amount = html.escape(str(tx.get("amount", "?")))
-    asset = html.escape(tx.get("assetId", ""))
-    lines = [f"<b>{html.escape(label)} SUBSCRIPTIONS</b>", "💰 Incoming transfer received!", f"Amount:  {amount} {asset}"]
-    ts_ms = tx.get("createdAt") or tx.get("lastUpdated")
-    if ts_ms:
-        sgt = pytz.timezone("Asia/Singapore")
-        dt = datetime.datetime.fromtimestamp(ts_ms / 1000, tz=pytz.utc).astimezone(sgt)
-        lines.append(f"Date:    {dt.strftime('%d %b %Y %H:%M SGT')}")
-
-    deposits = trace["deposits"]
-    if trace.get("error") or not deposits:
-        reason = trace.get("error") or "no deposit matched the sweep amount"
-        lines.append(f"Investor: ⚠️ could not trace ({html.escape(reason)})")
-    elif len(deposits) == 1:
-        d = deposits[0]
-        lines.append(f"Investor: {_link(BSCSCAN_ADDRESS, d['sender'])}")
-        if d["receiver"] != d["sender"]:
-            lines.append(f"Minted to: {_link(BSCSCAN_ADDRESS, d['receiver'])}")
-        lines.append(f"Ref:     {html.escape(d['ref'])}")
-        lines.append(f"Deposit tx: {_link(BSCSCAN_TX, d['tx_hash'])}")
-    else:
-        lines.append(f"Batch of {len(deposits)} deposits (matched by summed amount):")
-        for d in deposits:
-            lines.append(
-                f"  {d['amount_raw'] / 1e18:,.2f} from {_link(BSCSCAN_ADDRESS, d['sender'])} "
-                f"({html.escape(d['ref'])}) {_link(BSCSCAN_TX, d['tx_hash'])}"
-            )
-
-    if tx.get("txHash"):
-        lines.append(f"Sweep tx: {_link(BSCSCAN_TX, tx['txHash'])}")
-    lines.append(f"Fireblocks ID: {html.escape(str(tx.get('id', '')))}")
-    lines.append("@daryllty")
-    return "\n".join(lines)
-
-
-def get_wrapper_inflows(sdk, vault_id: str, contract: str, after_ms: int) -> list[dict]:
-    """
-    Fireblocks USDT inflows to vault_id that are on-chain sweeps by `contract`.
-    Cheap check (one receipt per tx), no deposit tracing — used by the daily summary.
-    If the RPC is down the tx is kept rather than dropped, so the count errs high.
-    """
-    results = []
-    for tx in get_incoming_transactions(sdk, vault_id, ASSET_ID, after_ms, CONTRACT_ADDRESS, min_amount=DUST_THRESHOLD_USDT):
-        try:
-            if not get_sweep_from_receipt(tx.get("txHash", ""), contract):
-                continue
-        except Exception as e:
-            logger.error(f"Wrapper sweep check failed for {tx.get('id')}, counting it anyway: {e}")
-        results.append(tx)
-    return results
 
 
 def format_amount_table(txs: list[dict]) -> str:
@@ -310,22 +226,6 @@ async def poll_mainnet_interval(bot: Bot, sdk, state: dict) -> None:
             except TelegramError as e:
                 logger.error(f"Interval poll alert error for {tx.get('id')}: {e}")
 
-    for label, vault_id, contract in WRAPPER_VAULTS:
-        txs = get_incoming_transactions(sdk, vault_id, ASSET_ID, after_ms, CONTRACT_ADDRESS, min_amount=DUST_THRESHOLD_USDT)
-        for tx in txs:
-            trace = await asyncio.to_thread(
-                trace_sweep, tx.get("txHash", ""), contract, WRAPPER_RPC_URL,
-                WRAPPER_TRACE_LOOKBACK_BLOCKS, WRAPPER_MAX_RANGE_BLOCKS,
-            )
-            if trace["is_sweep"] is False:
-                logger.info(f"{label} wrapper: tx {tx.get('id')} is not a sweep by {contract}, skipping")
-                continue
-            logger.info(f"{label} wrapper: tx {tx.get('id')} traced, method={trace['method']}, deposits={len(trace['deposits'])}")
-            try:
-                await send_alert_with_poll(bot, format_wrapper_alert(tx, label, trace), state)
-            except TelegramError as e:
-                logger.error(f"Wrapper alert error for {tx.get('id')}: {e}")
-
     state["interval_last_checked_ms"] = now_ms
     save_state(STATE_FILE, state)
 
@@ -383,9 +283,6 @@ async def daily_mainnet_check(bot: Bot, sdk, state: dict) -> None:
         logger.info(f"Daily mainnet check — polling {label} subscription vault after {sub_after_ms} ...")
         txs = get_incoming_transactions(sdk, vault_id, asset_id, sub_after_ms, contract_addr, min_amount=DUST_THRESHOLD_USDT)
         subscription_results.append((label, txs))
-    for label, vault_id, contract in WRAPPER_VAULTS:
-        logger.info(f"Daily mainnet check — polling {label} wrapper vault after {sub_after_ms} ...")
-        subscription_results.append((label, get_wrapper_inflows(sdk, vault_id, contract, sub_after_ms)))
 
     logger.info(f"Daily mainnet check — polling rAI redemption vault after {state['rai_redemption_last_checked_ms']} ...")
     rai_redemption_txs = get_incoming_transactions(
@@ -477,6 +374,24 @@ async def send_sweep_reminder(bot: Bot, sdk, state: dict) -> None:
         logger.error(f"Failed to send sweep reminder: {e}")
 
 
+async def send_daily_ascent_report(bot: Bot, sdk) -> None:
+    """Mon–Fri 16:05 SGT: DM the bAI/bAIX FOMO total + Ascent/main CSVs for the window
+    that closed at 16:00 (see ascent_report.py). Files are written to a temp dir;
+    the DM is the record."""
+    import tempfile
+    today = datetime.datetime.now(pytz.timezone("Asia/Singapore")).date()
+    try:
+        with tempfile.TemporaryDirectory() as out_dir:
+            await send_ascent_report(bot, sdk, today, REPORT_DM_CHAT_ID, out_dir)
+        logger.info(f"Ascent report sent for window ending {today} 16:00")
+    except Exception as e:
+        logger.error(f"Ascent report failed for {today}: {e}")
+        try:
+            await bot.send_message(chat_id=REPORT_DM_CHAT_ID, text=f"Ascent report FAILED for {today}: {html.escape(str(e))[:300]}\nRun ascent_report.py manually.")
+        except TelegramError:
+            pass
+
+
 # Redemptions start with an investor calling requestBurn() directly on the asset's
 # FundController contract on BSC — never touches a Fireblocks vault, so it has to be
 # watched on-chain rather than via Fireblocks. Unset addresses are skipped, so adding
@@ -563,14 +478,6 @@ async def main():
     sdk = load_sdk(FIREBLOCKS_API_KEY, FIREBLOCKS_PRIVATE_KEY_PATH)
     logger.info("Fireblocks mainnet SDK initialised")
 
-    # A wrapper vault that is also a plain subscription vault would alert twice per sweep.
-    plain_vault_ids = {str(v) for _, v, _, _ in SUBSCRIPTION_VAULTS}
-    for label, vault_id, contract in WRAPPER_VAULTS:
-        logger.info(f"Wrapper vault: {label} -> vault {vault_id}, contract {contract}")
-        if str(vault_id) in plain_vault_ids:
-            logger.warning(f"{label} wrapper vault {vault_id} is also in SUBSCRIPTION_VAULTS — sweeps will alert twice")
-    if not WRAPPER_VAULTS:
-        logger.info("Wrapper-vault poller disabled — no BAI/BAIX_WRAPPER_* pair configured")
 
     testnet_sdk = load_sdk(TESTNET_API_KEY, TESTNET_PRIVATE_KEY_PATH, env_var="TESTNET_FIREBLOCKS_PRIVATE_KEY")
     logger.info("Fireblocks testnet SDK initialised")
@@ -626,6 +533,18 @@ async def main():
         kwargs={"bot": bot, "sdk": sdk, "state": state},
         id="sweep_reminder",
     )
+
+    if REPORT_DM_CHAT_ID:
+        scheduler.add_job(
+            send_daily_ascent_report,
+            CronTrigger(day_of_week="mon-fri", hour=16, minute=5, timezone=sgt),
+            kwargs={"bot": bot, "sdk": sdk},
+            id="ascent_daily_report",
+            misfire_grace_time=1800,
+        )
+        logger.info("Ascent daily report: Mon-Fri 16:05 SGT -> DM")
+    else:
+        logger.info("Ascent daily report disabled — REPORT_DM_CHAT_ID not set")
 
     if BURN_WATCH_CONTRACTS:
         scheduler.add_job(
