@@ -34,6 +34,7 @@ import argparse
 import csv
 import datetime
 import os
+import time
 from decimal import Decimal
 
 import requests
@@ -51,6 +52,7 @@ PAGE = 500
 SWEEP_SELECTOR = "0x806aa235"  # submitOfficialMint(uint256 amount, bytes32 id)
 FETCH_MARGIN_MS = 10 * 60 * 1000   # widen the Fireblocks query; chain time decides
 NEAR_CUTOFF_SECONDS = 120
+BLOCK_BATCH_SIZE = 50
 RECEIPT_RPC_URL = "https://bsc-dataseed.binance.org"
 
 # Sweeps never reported to Ascent. Request IDs 25 and 26 (9 Dec 2026) — Daryl,
@@ -114,20 +116,43 @@ def sweep_amount(tx: dict) -> Decimal | None:
 
 
 def block_times(block_numbers: set[int]) -> dict[int, int]:
-    """Block number -> unix seconds, one batched JSON-RPC call."""
-    if not block_numbers:
-        return {}
+    """Block number -> unix seconds, via batched JSON-RPC calls.
+
+    bsc-dataseed rejects batches over ~100 calls (every entry comes back as an
+    error with id null; hit on 11 Dec 2026 with 103 sweep blocks), so batches
+    are capped at BLOCK_BATCH_SIZE and any block still missing is retried alone.
+    """
+    out: dict[int, int] = {}
     blocks = sorted(block_numbers)
-    reqs = [{"jsonrpc": "2.0", "id": i, "method": "eth_getBlockByNumber", "params": [hex(b), False]}
-            for i, b in enumerate(blocks)]
-    resp = requests.post(RECEIPT_RPC_URL, json=reqs, timeout=60)
-    resp.raise_for_status()
-    by_id = {r["id"]: r.get("result") for r in resp.json()}
-    out = {}
-    for i, b in enumerate(blocks):
-        if not by_id.get(i):
+    for i in range(0, len(blocks), BLOCK_BATCH_SIZE):
+        chunk = blocks[i:i + BLOCK_BATCH_SIZE]
+        reqs = [{"jsonrpc": "2.0", "id": j, "method": "eth_getBlockByNumber", "params": [hex(b), False]}
+                for j, b in enumerate(chunk)]
+        try:
+            resp = requests.post(RECEIPT_RPC_URL, json=reqs, timeout=60)
+            resp.raise_for_status()
+            body = resp.json()
+        except Exception:
+            body = []
+        for r in body if isinstance(body, list) else []:
+            if isinstance(r.get("id"), int) and r.get("result"):
+                out[chunk[r["id"]]] = int(r["result"]["timestamp"], 16)
+    for b in blocks:
+        if b in out:
+            continue
+        for _ in range(3):
+            try:
+                resp = requests.post(RECEIPT_RPC_URL, json={"jsonrpc": "2.0", "id": 1,
+                                     "method": "eth_getBlockByNumber", "params": [hex(b), False]}, timeout=20)
+                result = resp.json().get("result")
+                if result:
+                    out[b] = int(result["timestamp"], 16)
+                    break
+            except Exception:
+                pass
+            time.sleep(1)
+        else:
             raise RuntimeError(f"block {b} not returned by {RECEIPT_RPC_URL}")
-        out[b] = int(by_id[i]["timestamp"], 16)
     return out
 
 
@@ -205,7 +230,8 @@ def format_summary(rows: list[dict], cutoff_date: datetime.date, balances: dict[
     if balances:
         lines.append("Vault balances now (cross-check):")
         for product, vault_id in RECEIVING_VAULTS:
-            lines.append(f"  {product} vault {vault_id}: {balances.get(product, 0):,.6f} USDT")
+            bal = balances.get(product)
+            lines.append(f"  {product} vault {vault_id}: " + (f"{bal:,.6f} USDT" if bal is not None else "couldn't read, check the console"))
     near = [r for r in rows if r["near_cutoff"]]
     if near:
         lines.append(f"{len(near)} sweep(s) within 2 min of a cutoff — check the console batch (see main.csv).")
@@ -223,7 +249,7 @@ def get_balances(sdk) -> dict[str, float]:
         try:
             out[product] = float(sdk.get_vault_account_asset(vault_id, asset).get("total", 0) or 0)
         except Exception:
-            pass
+            out[product] = None  # shown as "couldn't read", not 0
     return out
 
 

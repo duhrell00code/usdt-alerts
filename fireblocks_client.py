@@ -31,14 +31,20 @@ def load_sdk(api_key: str, private_key_path: str, env_var: str = "FIREBLOCKS_PRI
     return FireblocksSDK(private_key, api_key)
 
 
-def get_vault_balance(sdk: FireblocksSDK, vault_account_id: str, asset_id: str) -> float:
-    """Return the total balance of asset_id in vault_account_id, or 0.0 on error."""
+def get_vault_balance(sdk: FireblocksSDK, vault_account_id: str, asset_id: str) -> Optional[float]:
+    """Return the total balance of asset_id in vault_account_id, or None on error.
+    (Used to return 0.0 on error, which made the sweep reminder go quiet during the
+    13-14 Dec 2026 API freeze instead of saying it couldn't check.)"""
     try:
         asset = sdk.get_vault_account_asset(vault_account_id, asset_id)
         return float(asset.get("total", 0) or 0)
     except Exception as e:
-        logger.error(f"Failed to fetch vault balance: {e}")
-        return 0.0
+        logger.error(f"Failed to fetch vault balance for vault {vault_account_id}: {e}")
+        return None
+
+
+# Fireblocks caps one page at 500 transactions.
+INCOMING_PAGE_LIMIT = 500
 
 
 def get_incoming_transactions(
@@ -48,20 +54,29 @@ def get_incoming_transactions(
     after_ms: int,
     contract_address: Optional[str] = None,
     min_amount: float = 0.0,
-) -> list[dict]:
+) -> Optional[list[dict]]:
     """
     Return completed INCOMING transactions to vault_account_id for asset_id
-    that arrived after after_ms (Unix milliseconds).
+    that arrived after after_ms (Unix milliseconds), or None if Fireblocks
+    could not be reached, so callers can tell "nothing new" from "couldn't check".
+
+    Filtered by destination vault on Fireblocks' side. It used to fetch the latest
+    50 transactions workspace-wide and filter here, so on a busy day (100+ bAI
+    sweep calls) a real deposit could fall outside those 50 and be missed.
     """
     try:
         txs = sdk.get_transactions(
             after=after_ms,
             status=TRANSACTION_STATUS_COMPLETED,
-            limit=50,
+            dest_type="VAULT_ACCOUNT",
+            dest_id=str(vault_account_id),
+            limit=INCOMING_PAGE_LIMIT,
         )
     except Exception as e:
         logger.error(f"Fireblocks API error: {e}")
-        return []
+        return None
+    if len(txs) >= INCOMING_PAGE_LIMIT:
+        logger.warning(f"Vault {vault_account_id}: hit the {INCOMING_PAGE_LIMIT}-tx page limit, older txs in the window may be missed")
 
     logger.info(f"Fireblocks returned {len(txs)} completed tx(s) after {after_ms}")
     results = []

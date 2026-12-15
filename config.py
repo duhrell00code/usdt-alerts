@@ -66,6 +66,25 @@ BAIX_WRAPPER_VAULT_ACCOUNT_ID = os.getenv("BAIX_WRAPPER_VAULT_ACCOUNT_ID")
 # Unset = job disabled. Operator vaults (37/38) default inside ascent_report.py.
 REPORT_DM_CHAT_ID = os.getenv("REPORT_DM_CHAT_ID")
 
+# Outflow watch (outflow_watch.py): Lark card when funds leave the bAI/bAIX receiving
+# vaults for a watched address. Job runs only if both the webhook URL and at least one
+# destination address are set.
+LARK_OUTFLOW_WEBHOOK_URL = os.getenv("LARK_OUTFLOW_WEBHOOK_URL")
+LARK_OUTFLOW_SECRET = os.getenv("LARK_OUTFLOW_SECRET")        # only if signature verification is on
+LARK_OUTFLOW_MENTION = os.getenv("LARK_OUTFLOW_MENTION")      # open_id (ou_...), email, or "all"
+LARK_OUTFLOW_MESSAGE = os.getenv("LARK_OUTFLOW_MESSAGE", "")  # line shown at the top of each card
+_OUTFLOW_VAULT_LABELS = {"29": "bAI vault 29", "33": "bAIX vault 33"}
+OUTFLOW_VAULTS = {
+    v.strip(): _OUTFLOW_VAULT_LABELS.get(v.strip(), f"vault {v.strip()}")
+    for v in os.getenv("OUTFLOW_VAULT_IDS", "29,33").split(",") if v.strip()
+}
+OUTFLOW_DEST_ADDRESSES = {
+    a.strip().lower() for a in os.getenv("OUTFLOW_DEST_ADDRESSES", "").split(",") if a.strip()
+}
+# Polls run 16:00-16:30 SGT Mon-Fri only (bot.py). 72h lookback spans the weekend, so a
+# transfer completed outside the window is still alerted at the next window.
+OUTFLOW_LOOKBACK_HOURS = int(os.getenv("OUTFLOW_LOOKBACK_HOURS", "72"))
+
 # NAV submission monitoring — contract call from Vault 3 to each fund's NAV contract
 NAV_VAULT_ID = os.getenv("NAV_VAULT_ID")
 RAI_NAV_CONTRACT = os.getenv("RAI_NAV_CONTRACT", "").lower() or None

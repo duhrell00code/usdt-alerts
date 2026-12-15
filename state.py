@@ -19,6 +19,10 @@ def load_state(path: str) -> dict:
         data.setdefault("pending_polls", {})
         data.setdefault("burn_watch_cursors", {})
         data.setdefault("pending_burns", {})
+        data.setdefault("outflow_watch_since_ms", _now_ms() - LOOKBACK_MS)
+        data.setdefault("outflow_alerted", {})
+        data.setdefault("fireblocks_fail_count", 0)
+        data.setdefault("fireblocks_fail_alerted", False)
         return data
     now = _now_ms()
     return {
@@ -31,6 +35,10 @@ def load_state(path: str) -> dict:
         "pending_polls": {},
         "burn_watch_cursors": {},
         "pending_burns": {},
+        "outflow_watch_since_ms": now - LOOKBACK_MS,
+        "outflow_alerted": {},
+        "fireblocks_fail_count": 0,
+        "fireblocks_fail_alerted": False,
     }
 
 

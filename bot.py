@@ -41,6 +41,9 @@ from config import (
     BURN_WATCH_MAX_RANGE_BLOCKS,
     BURN_RENOTIFY_SECONDS,
     REPORT_DM_CHAT_ID,
+    LARK_OUTFLOW_WEBHOOK_URL,
+    OUTFLOW_DEST_ADDRESSES,
+    OUTFLOW_VAULTS,
     TESTNET_API_KEY,
     TESTNET_PRIVATE_KEY_PATH,
     TESTNET_VAULT_ACCOUNT_ID,
@@ -58,6 +61,7 @@ from fireblocks_client import (
 )
 from state import load_state, save_state
 from ascent_report import send_report as send_ascent_report
+from outflow_watch import poll_outflows
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -172,6 +176,40 @@ async def send_alert_with_poll(
     logger.info(f"Poll sent: {poll_id}")
 
 
+FIREBLOCKS_FAIL_ALERT_CYCLES = 3  # 3 failed 5-min interval polls = 15 min before warning
+
+
+async def note_fireblocks_health(bot: Bot, state: dict, ok: bool) -> None:
+    """Warn the alert chat once when the mainnet interval poll has failed
+    FIREBLOCKS_FAIL_ALERT_CYCLES times in a row, and say so when it recovers.
+    Added after the 13-14 Dec 2026 API freeze, which went unnoticed for a day."""
+    if ok:
+        if state.get("fireblocks_fail_alerted"):
+            try:
+                await bot.send_message(chat_id=CHAT_ID, text="Fireblocks API is reachable again. Alerts are back to normal.\n@daryllty")
+            except TelegramError as e:
+                logger.error(f"Failed to send Fireblocks recovery notice: {e}")
+                return
+        state["fireblocks_fail_count"] = 0
+        state["fireblocks_fail_alerted"] = False
+        return
+    state["fireblocks_fail_count"] = state.get("fireblocks_fail_count", 0) + 1
+    if state["fireblocks_fail_count"] >= FIREBLOCKS_FAIL_ALERT_CYCLES and not state.get("fireblocks_fail_alerted"):
+        try:
+            await bot.send_message(
+                chat_id=CHAT_ID,
+                text=(
+                    f"Fireblocks API calls have been failing for {state['fireblocks_fail_count'] * 5} min. "
+                    "Deposit/redemption alerts, the daily check and the sweep reminder can't run. "
+                    "Check the API user (status, IP allowlist) and the Railway logs. "
+                    "Nothing is lost: missed transactions are picked up once the API is back.\n@daryllty"
+                ),
+            )
+            state["fireblocks_fail_alerted"] = True
+        except TelegramError as e:
+            logger.error(f"Failed to send Fireblocks failure warning: {e}")
+
+
 async def poll_fireblocks(
     bot: Bot,
     sdk,
@@ -189,6 +227,9 @@ async def poll_fireblocks(
 
     logger.info(f"Polling Fireblocks ({label}) for transactions after {after_ms} ...")
     txs = get_incoming_transactions(sdk, vault_account_id, asset_id, after_ms, contract_address)
+    if txs is None:
+        logger.warning(f"Fireblocks ({label}) poll failed; cursor kept at {after_ms} for retry")
+        return
 
     if txs:
         logger.info(f"Found {len(txs)} new {label} transaction(s)")
@@ -218,9 +259,21 @@ async def poll_mainnet_interval(bot: Bot, sdk, state: dict) -> None:
             (RAIX_REDEMPTION_VAULT_ACCOUNT_ID, RAIX_REDEMPTION_ASSET_ID, RAIX_REDEMPTION_CONTRACT_ADDRESS, "REDEMPTIONS")
         )
 
+    # Fetch every vault first. If any call fails, alert nothing and keep the cursor,
+    # so the whole window is retried next cycle (no duplicates, nothing skipped).
+    fetched = []
     for vault_id, asset_id, contract_addr, category in vault_checks:
         min_amt = DUST_THRESHOLD_USDT if category == "SUBSCRIPTIONS" else 0.0
         txs = get_incoming_transactions(sdk, vault_id, asset_id, after_ms, contract_addr, min_amount=min_amt)
+        if txs is None:
+            logger.warning(f"Interval poll: Fireblocks call failed for vault {vault_id}; cursor kept at {after_ms}")
+            await note_fireblocks_health(bot, state, ok=False)
+            save_state(STATE_FILE, state)
+            return
+        fetched.append((category, txs))
+    await note_fireblocks_health(bot, state, ok=True)
+
+    for category, txs in fetched:
         for tx in txs:
             try:
                 await send_alert_with_poll(bot, format_alert(tx, category=category), state)
@@ -301,6 +354,27 @@ async def daily_mainnet_check(bot: Bot, sdk, state: dict) -> None:
     else:
         logger.info("Daily mainnet check — skipping rAIX redemption vault (RAIX_REDEMPTION_ASSET_ID not set)")
 
+    # Never send "all clear" when a vault couldn't be checked (13-14 Dec 2026 freeze
+    # produced a false all-clear). Cursors stay put so the next check covers the gap.
+    failed = [label for label, txs in subscription_results if txs is None]
+    if rai_redemption_txs is None:
+        failed.append("rAI redemption")
+    if raix_redemption_txs is None:
+        failed.append("rAIX redemption")
+    if failed:
+        logger.error(f"Daily mainnet check: Fireblocks failed for {failed}; no summary sent, cursors kept")
+        try:
+            await bot.send_message(
+                chat_id=CHAT_ID,
+                text=(
+                    f"Daily vault check FAILED: couldn't read Fireblocks for {', '.join(failed)}. "
+                    "This is NOT an all clear. Check the vaults in the Fireblocks console.\n@daryllty"
+                ),
+            )
+        except TelegramError as e:
+            logger.error(f"Failed to send daily check failure notice: {e}")
+        return
+
     subscription_txs = [tx for _, txs in subscription_results for tx in txs]
     redemption_txs = rai_redemption_txs + raix_redemption_txs
     if subscription_txs or redemption_txs:
@@ -358,6 +432,17 @@ async def send_sweep_reminder(bot: Bot, sdk, state: dict) -> None:
         asyncio.to_thread(get_vault_balance, sdk, RSTR_VAULT_ACCOUNT_ID, ASSET_ID),
         asyncio.to_thread(get_vault_balance, sdk, RAIX_VAULT_ACCOUNT_ID, ASSET_ID),
     )
+    unread = [label for label, bal in [("rAI", rai_balance), ("rSTR", rstr_balance), ("rAIX", raix_balance)] if bal is None]
+    if unread:
+        logger.error(f"Sweep reminder: couldn't read balances for {unread}")
+        try:
+            await bot.send_message(
+                chat_id=CHAT_ID,
+                text=f"@daryllty Sweep reminder couldn't read the {', '.join(unread)} vault balance(s) from Fireblocks. Check them in the console before 16:25.",
+            )
+        except TelegramError as e:
+            logger.error(f"Failed to send sweep reminder failure notice: {e}")
+        return
     if rai_balance < 99 and rstr_balance < 99 and raix_balance < 99:
         logger.info(f"Sweep reminder skipped — rAI={rai_balance}, rSTR={rstr_balance}, rAIX={raix_balance}")
         return
@@ -388,7 +473,7 @@ async def send_daily_ascent_report(bot: Bot, sdk) -> None:
     except Exception as e:
         logger.error(f"Ascent report failed for {today}: {e}")
         try:
-            await bot.send_message(chat_id=REPORT_DM_CHAT_ID, text=f"Ascent report FAILED for {today}: {html.escape(str(e))[:300]}\nRun ascent_report.py manually.")
+            await bot.send_message(chat_id=REPORT_DM_CHAT_ID, text=f"Ascent report FAILED for {today}: {str(e)[:300]}\nRun ascent_report.py manually.")  # plain text: no html.escape (it showed &quot; on 14 Dec)
         except TelegramError:
             pass
 
@@ -567,6 +652,18 @@ async def main():
         )
     else:
         logger.info("Burn-request watch disabled — no FundController contract addresses configured")
+
+    if LARK_OUTFLOW_WEBHOOK_URL and OUTFLOW_DEST_ADDRESSES:
+        # Sweep window only: every minute 16:00-16:30 SGT, Mon-Fri (holidays not skipped).
+        scheduler.add_job(
+            poll_outflows,
+            CronTrigger(day_of_week="mon-fri", hour=16, minute="0-30", timezone=sgt),
+            kwargs={"sdk": sdk, "state": state},
+            id="outflow_watch_poll",
+        )
+        logger.info(f"Outflow watch: vaults {', '.join(OUTFLOW_VAULTS)} -> {len(OUTFLOW_DEST_ADDRESSES)} address(es), every minute 16:00-16:30 SGT Mon-Fri, Lark")
+    else:
+        logger.info("Outflow watch disabled — LARK_OUTFLOW_WEBHOOK_URL or OUTFLOW_DEST_ADDRESSES not set")
 
     scheduler.start()
 
