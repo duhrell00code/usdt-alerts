@@ -19,9 +19,6 @@ from config import (
     RAI_VAULT_ACCOUNT_ID,
     ASSET_ID,
     CONTRACT_ADDRESS,
-    RSTR_VAULT_ACCOUNT_ID,
-    RSTR_CONTRACT_ADDRESS,
-    RSTR_REDEMPTION_CONTRACT_ADDRESS,
     RAI_REDEMPTION_VAULT_ACCOUNT_ID,
     RAI_REDEMPTION_ASSET_ID,
     RAI_REDEMPTION_CONTRACT_ADDRESS,
@@ -35,11 +32,6 @@ from config import (
     RAI_MANTLE_VAULT_ACCOUNT_ID,
     RAIX_MANTLE_VAULT_ACCOUNT_ID,
     DUST_THRESHOLD_USDT,
-    BURN_WATCH_RPC_URL,
-    BURN_REMINDER_DAYS,
-    BURN_WATCH_LOOKBACK_BLOCKS,
-    BURN_WATCH_MAX_RANGE_BLOCKS,
-    BURN_RENOTIFY_SECONDS,
     REPORT_DM_CHAT_ID,
     LARK_OUTFLOW_WEBHOOK_URL,
     OUTFLOW_DEST_ADDRESSES,
@@ -56,16 +48,14 @@ from fireblocks_client import (
     load_sdk,
     get_incoming_transactions,
     get_vault_balance,
-    get_current_block_number,
-    get_burn_requests,
 )
 from state import load_state, save_state
-from ascent_report import send_report as send_ascent_report
+from ascent_report import send_report as send_ascent_report, RECEIVING_VAULTS
 from outflow_watch import poll_outflows
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
-    level=logging.DEBUG,
+    level=logging.INFO,  # was DEBUG: the 5-second poll-answer check flooded the Railway logs
 )
 # httpx logs full request URLs, which contain the Telegram bot token
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -73,16 +63,14 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 RENOTIFY_SECONDS = 1800  # 30 minutes
-BURN_WATCH_HEAD_LAG_BLOCKS = 200  # ~90s; publicnode backends were seen 77 blocks apart (10 Dec 2026)
-SWEEP_RENOTIFY_SECONDS = 300  # 5-minute nag — sweep window is 16:00–16:25 SGT
+SWEEP_THRESHOLD_USDT = 99  # a vault at or above this still needs sweeping to FOMO
 
-# Every subscription vault polled by both poll_mainnet_interval and daily_mainnet_check.
+# Every subscription vault polled by daily_mainnet_check (rSTR dropped 21 Dec 2026).
 # Adding a new chain/vault is a one-line addition here — nothing else needs touching.
-# Rows with no vault ID or asset ID are dropped (Mantle is optional and currently unused).
+# Rows with no vault ID or asset ID are dropped (Mantle is optional).
 SUBSCRIPTION_VAULTS = [
     row for row in [
         ("rAI",           RAI_VAULT_ACCOUNT_ID,         ASSET_ID,        CONTRACT_ADDRESS),
-        ("rSTR",          RSTR_VAULT_ACCOUNT_ID,        ASSET_ID,        RSTR_CONTRACT_ADDRESS),
         ("rAIX",          RAIX_VAULT_ACCOUNT_ID,        ASSET_ID,        RAIX_CONTRACT_ADDRESS),
         ("rAI (Mantle)",  RAI_MANTLE_VAULT_ACCOUNT_ID,  MANTLE_ASSET_ID, MANTLE_CONTRACT_ADDRESS),
         ("rAIX (Mantle)", RAIX_MANTLE_VAULT_ACCOUNT_ID, MANTLE_ASSET_ID, MANTLE_CONTRACT_ADDRESS),
@@ -149,7 +137,6 @@ def format_amount_table(txs: list[dict]) -> str:
 
 
 POLL_OPTIONS_DEFAULT = ["✅ Acknowledge"]
-POLL_OPTIONS_SWEEP = ["✅ Transferred", "⏰ Delay"]
 
 
 async def send_alert_with_poll(
@@ -174,40 +161,6 @@ async def send_alert_with_poll(
         "options": options,
     }
     logger.info(f"Poll sent: {poll_id}")
-
-
-FIREBLOCKS_FAIL_ALERT_CYCLES = 3  # 3 failed 5-min interval polls = 15 min before warning
-
-
-async def note_fireblocks_health(bot: Bot, state: dict, ok: bool) -> None:
-    """Warn the alert chat once when the mainnet interval poll has failed
-    FIREBLOCKS_FAIL_ALERT_CYCLES times in a row, and say so when it recovers.
-    Added after the 13-14 Dec 2026 API freeze, which went unnoticed for a day."""
-    if ok:
-        if state.get("fireblocks_fail_alerted"):
-            try:
-                await bot.send_message(chat_id=CHAT_ID, text="Fireblocks API is reachable again. Alerts are back to normal.\n@daryllty")
-            except TelegramError as e:
-                logger.error(f"Failed to send Fireblocks recovery notice: {e}")
-                return
-        state["fireblocks_fail_count"] = 0
-        state["fireblocks_fail_alerted"] = False
-        return
-    state["fireblocks_fail_count"] = state.get("fireblocks_fail_count", 0) + 1
-    if state["fireblocks_fail_count"] >= FIREBLOCKS_FAIL_ALERT_CYCLES and not state.get("fireblocks_fail_alerted"):
-        try:
-            await bot.send_message(
-                chat_id=CHAT_ID,
-                text=(
-                    f"Fireblocks API calls have been failing for {state['fireblocks_fail_count'] * 5} min. "
-                    "Deposit/redemption alerts, the daily check and the sweep reminder can't run. "
-                    "Check the API user (status, IP allowlist) and the Railway logs. "
-                    "Nothing is lost: missed transactions are picked up once the API is back.\n@daryllty"
-                ),
-            )
-            state["fireblocks_fail_alerted"] = True
-        except TelegramError as e:
-            logger.error(f"Failed to send Fireblocks failure warning: {e}")
 
 
 async def poll_fireblocks(
@@ -241,46 +194,6 @@ async def poll_fireblocks(
             logger.error(f"Failed to send alert for tx {tx.get('id')}: {e}")
 
     state[state_key] = now_ms
-    save_state(STATE_FILE, state)
-
-
-async def poll_mainnet_interval(bot: Bot, sdk, state: dict) -> None:
-    now_ms = int(time.time() * 1000)
-    after_ms = state["interval_last_checked_ms"]
-
-    vault_checks = [
-        (vault_id, asset_id, contract_addr, "SUBSCRIPTIONS")
-        for _, vault_id, asset_id, contract_addr in SUBSCRIPTION_VAULTS
-    ] + [
-        (RAI_REDEMPTION_VAULT_ACCOUNT_ID, RAI_REDEMPTION_ASSET_ID, RAI_REDEMPTION_CONTRACT_ADDRESS, "REDEMPTIONS"),
-    ]
-    if RAIX_REDEMPTION_ASSET_ID:
-        vault_checks.append(
-            (RAIX_REDEMPTION_VAULT_ACCOUNT_ID, RAIX_REDEMPTION_ASSET_ID, RAIX_REDEMPTION_CONTRACT_ADDRESS, "REDEMPTIONS")
-        )
-
-    # Fetch every vault first. If any call fails, alert nothing and keep the cursor,
-    # so the whole window is retried next cycle (no duplicates, nothing skipped).
-    fetched = []
-    for vault_id, asset_id, contract_addr, category in vault_checks:
-        min_amt = DUST_THRESHOLD_USDT if category == "SUBSCRIPTIONS" else 0.0
-        txs = get_incoming_transactions(sdk, vault_id, asset_id, after_ms, contract_addr, min_amount=min_amt)
-        if txs is None:
-            logger.warning(f"Interval poll: Fireblocks call failed for vault {vault_id}; cursor kept at {after_ms}")
-            await note_fireblocks_health(bot, state, ok=False)
-            save_state(STATE_FILE, state)
-            return
-        fetched.append((category, txs))
-    await note_fireblocks_health(bot, state, ok=True)
-
-    for category, txs in fetched:
-        for tx in txs:
-            try:
-                await send_alert_with_poll(bot, format_alert(tx, category=category), state)
-            except TelegramError as e:
-                logger.error(f"Interval poll alert error for {tx.get('id')}: {e}")
-
-    state["interval_last_checked_ms"] = now_ms
     save_state(STATE_FILE, state)
 
 
@@ -328,41 +241,57 @@ async def check_unacknowledged_polls(bot: Bot, state: dict) -> None:
     save_state(STATE_FILE, state)
 
 
+SGT = pytz.timezone("Asia/Singapore")
+DAILY_CHECK_HOUR = 16
+
+
+def daily_check_window_start(now: datetime.datetime) -> int:
+    """Start of the daily check's window, in ms: the previous run day at 16:00 SGT.
+    The check runs Sun-Fri, so Sunday looks back to Friday 16:00 (covers Saturday).
+    Worked out from the clock, not a saved cursor: Railway wipes state.json on every
+    deploy, and a reset cursor only looks back 10 minutes (21 Dec 2026)."""
+    day = now.astimezone(SGT).date() - datetime.timedelta(days=1)
+    if day.weekday() == 5:  # Saturday: no run, go back to Friday
+        day -= datetime.timedelta(days=1)
+    start = SGT.localize(datetime.datetime(day.year, day.month, day.day, DAILY_CHECK_HOUR))
+    return int(start.timestamp() * 1000)
+
+
 async def daily_mainnet_check(bot: Bot, sdk, state: dict) -> None:
-    now_ms = int(time.time() * 1000)
-    sub_after_ms = state["last_checked_ms"]
+    """Sun-Fri 16:00 SGT: one summary + one Acknowledge poll for every rAI/rAIX
+    subscription (BSC + Mantle) and redemption since the previous run day 16:00.
+    Replaced the 5-minute per-transaction alerts on 21 Dec 2026 (Daryl)."""
+    after_ms = daily_check_window_start(datetime.datetime.now(SGT))
+    logger.info(f"Daily mainnet check — window from {after_ms}")
 
     subscription_results = []  # (label, txs), one entry per SUBSCRIPTION_VAULTS row
     for label, vault_id, asset_id, contract_addr in SUBSCRIPTION_VAULTS:
-        logger.info(f"Daily mainnet check — polling {label} subscription vault after {sub_after_ms} ...")
-        txs = get_incoming_transactions(sdk, vault_id, asset_id, sub_after_ms, contract_addr, min_amount=DUST_THRESHOLD_USDT)
+        txs = get_incoming_transactions(sdk, vault_id, asset_id, after_ms, contract_addr, min_amount=DUST_THRESHOLD_USDT)
         subscription_results.append((label, txs))
 
-    logger.info(f"Daily mainnet check — polling rAI redemption vault after {state['rai_redemption_last_checked_ms']} ...")
     rai_redemption_txs = get_incoming_transactions(
         sdk, RAI_REDEMPTION_VAULT_ACCOUNT_ID, RAI_REDEMPTION_ASSET_ID,
-        state["rai_redemption_last_checked_ms"], RAI_REDEMPTION_CONTRACT_ADDRESS,
+        after_ms, RAI_REDEMPTION_CONTRACT_ADDRESS,
     )
 
     raix_redemption_txs = []
     if RAIX_REDEMPTION_ASSET_ID:
-        logger.info(f"Daily mainnet check — polling rAIX redemption vault after {state['raix_redemption_last_checked_ms']} ...")
         raix_redemption_txs = get_incoming_transactions(
             sdk, RAIX_REDEMPTION_VAULT_ACCOUNT_ID, RAIX_REDEMPTION_ASSET_ID,
-            state["raix_redemption_last_checked_ms"], RAIX_REDEMPTION_CONTRACT_ADDRESS,
+            after_ms, RAIX_REDEMPTION_CONTRACT_ADDRESS,
         )
     else:
         logger.info("Daily mainnet check — skipping rAIX redemption vault (RAIX_REDEMPTION_ASSET_ID not set)")
 
     # Never send "all clear" when a vault couldn't be checked (13-14 Dec 2026 freeze
-    # produced a false all-clear). Cursors stay put so the next check covers the gap.
+    # produced a false all-clear).
     failed = [label for label, txs in subscription_results if txs is None]
     if rai_redemption_txs is None:
         failed.append("rAI redemption")
     if raix_redemption_txs is None:
         failed.append("rAIX redemption")
     if failed:
-        logger.error(f"Daily mainnet check: Fireblocks failed for {failed}; no summary sent, cursors kept")
+        logger.error(f"Daily mainnet check: Fireblocks failed for {failed}; no summary sent")
         try:
             await bot.send_message(
                 chat_id=CHAT_ID,
@@ -383,11 +312,6 @@ async def daily_mainnet_check(bot: Bot, sdk, state: dict) -> None:
             f"Found {len(subscription_txs)} subscription(s) ({sub_breakdown}), "
             f"{len(redemption_txs)} redemption(s) (rAI={len(rai_redemption_txs)})"
         )
-
-    state["last_checked_ms"] = now_ms
-    state["rai_redemption_last_checked_ms"] = now_ms
-    state["raix_redemption_last_checked_ms"] = now_ms
-    save_state(STATE_FILE, state)
 
     total = len(subscription_txs) + len(redemption_txs)
     try:
@@ -424,46 +348,57 @@ async def daily_mainnet_check(bot: Bot, sdk, state: dict) -> None:
         logger.info(f"Daily summary sent (subs={len(subscription_txs)}, redemptions={len(redemption_txs)})")
     except TelegramError as e:
         logger.error(f"Failed to send daily summary: {e}")
+    save_state(STATE_FILE, state)  # keeps the summary's pending poll for the 30-min re-alert
+
+
+# Vaults the sweep reminder watches (rSTR dropped, AI/AIX added 21 Dec 2026).
+SWEEP_VAULTS = [("rAI", RAI_VAULT_ACCOUNT_ID), ("rAIX", RAIX_VAULT_ACCOUNT_ID)] + [
+    ("AI" if product == "bAI" else "AIX", vault_id) for product, vault_id in RECEIVING_VAULTS
+]
 
 
 async def send_sweep_reminder(bot: Bot, sdk, state: dict) -> None:
-    rai_balance, rstr_balance, raix_balance = await asyncio.gather(
-        asyncio.to_thread(get_vault_balance, sdk, RAI_VAULT_ACCOUNT_ID, ASSET_ID),
-        asyncio.to_thread(get_vault_balance, sdk, RSTR_VAULT_ACCOUNT_ID, ASSET_ID),
-        asyncio.to_thread(get_vault_balance, sdk, RAIX_VAULT_ACCOUNT_ID, ASSET_ID),
-    )
-    unread = [label for label, bal in [("rAI", rai_balance), ("rSTR", rstr_balance), ("rAIX", raix_balance)] if bal is None]
+    """Mon-Fri every 5 min, 16:00-16:25 SGT. Reads the balances fresh each run and posts
+    only while a vault still holds >= SWEEP_THRESHOLD_USDT, so it stops by itself once
+    everything is swept to FOMO. No poll: the next run is the nag (Daryl, 21 Dec 2026)."""
+    balances = await asyncio.gather(*[
+        asyncio.to_thread(get_vault_balance, sdk, vault_id, ASSET_ID) for _, vault_id in SWEEP_VAULTS
+    ])
+    results = [(label, vault_id, bal) for (label, vault_id), bal in zip(SWEEP_VAULTS, balances)]
+    today = datetime.datetime.now(SGT).date().isoformat()
+
+    unread = [label for label, _, bal in results if bal is None]
     if unread:
         logger.error(f"Sweep reminder: couldn't read balances for {unread}")
-        try:
-            await bot.send_message(
-                chat_id=CHAT_ID,
-                text=f"@daryllty Sweep reminder couldn't read the {', '.join(unread)} vault balance(s) from Fireblocks. Check them in the console before 16:25.",
-            )
-        except TelegramError as e:
-            logger.error(f"Failed to send sweep reminder failure notice: {e}")
-        return
-    if rai_balance < 99 and rstr_balance < 99 and raix_balance < 99:
-        logger.info(f"Sweep reminder skipped — rAI={rai_balance}, rSTR={rstr_balance}, rAIX={raix_balance}")
+        if state.get("sweep_unread_notified") != today:  # once a day, not every 5 min
+            try:
+                await bot.send_message(
+                    chat_id=CHAT_ID,
+                    text=f"@daryllty Sweep reminder couldn't read the {', '.join(unread)} vault balance(s) from Fireblocks. Check them in the console before 16:25.",
+                )
+                state["sweep_unread_notified"] = today
+                save_state(STATE_FILE, state)
+            except TelegramError as e:
+                logger.error(f"Failed to send sweep reminder failure notice: {e}")
+
+    due = [(label, vault_id, bal) for label, vault_id, bal in results if bal is not None and bal >= SWEEP_THRESHOLD_USDT]
+    if not due:
+        logger.info(f"Sweep reminder: nothing to sweep ({', '.join(f'{l}={b}' for l, _, b in results)})")
         return
     lines = ["@daryllty Sweep funds -> FOMO", ""]
-    if rai_balance >= 99:
-        lines.append(f"rAI Vault:  {rai_balance} {ASSET_ID}")
-    if rstr_balance >= 99:
-        lines.append(f"rSTR Vault: {rstr_balance} {ASSET_ID}")
-    if raix_balance >= 99:
-        lines.append(f"rAIX Vault: {raix_balance} {ASSET_ID}")
+    lines += [f"{label} vault {vault_id}: {bal:,.6f} {ASSET_ID}" for label, vault_id, bal in due]
+    lines += ["", "Checking again in 5 min until 16:25."]
     try:
-        await send_alert_with_poll(bot, "\n".join(lines), state, renotify_seconds=SWEEP_RENOTIFY_SECONDS, options=POLL_OPTIONS_SWEEP)
-        logger.info(f"Sweep reminder sent (rAI={rai_balance}, rSTR={rstr_balance}, rAIX={raix_balance})")
+        await bot.send_message(chat_id=CHAT_ID, text="\n".join(lines))
+        logger.info(f"Sweep reminder sent ({', '.join(f'{l}={b}' for l, _, b in due)})")
     except TelegramError as e:
         logger.error(f"Failed to send sweep reminder: {e}")
 
 
 async def send_daily_ascent_report(bot: Bot, sdk) -> None:
-    """Mon–Fri 16:05 SGT: DM the bAI/bAIX FOMO total + Ascent/main CSVs for the window
-    that closed at 16:00 (see ascent_report.py). Files are written to a temp dir;
-    the DM is the record."""
+    """Mon–Fri 16:05 SGT: DM the bAI/bAIX console mint batches completed in the window
+    that closed at 16:00, as minted.csv + main.csv (see ascent_report.py). Files are
+    written to a temp dir; the DM is the record."""
     import tempfile
     today = datetime.datetime.now(pytz.timezone("Asia/Singapore")).date()
     try:
@@ -476,93 +411,6 @@ async def send_daily_ascent_report(bot: Bot, sdk) -> None:
             await bot.send_message(chat_id=REPORT_DM_CHAT_ID, text=f"Ascent report FAILED for {today}: {str(e)[:300]}\nRun ascent_report.py manually.")  # plain text: no html.escape (it showed &quot; on 14 Dec)
         except TelegramError:
             pass
-
-
-# Redemptions start with an investor calling requestBurn() directly on the asset's
-# FundController contract on BSC — never touches a Fireblocks vault, so it has to be
-# watched on-chain rather than via Fireblocks. Unset addresses are skipped, so adding
-# another asset later is a config-only change.
-BURN_WATCH_CONTRACTS = {
-    label: addr for label, addr in [
-        ("rAI", RAI_REDEMPTION_CONTRACT_ADDRESS),
-        ("rSTR", RSTR_REDEMPTION_CONTRACT_ADDRESS),
-        ("rAIX", RAIX_REDEMPTION_CONTRACT_ADDRESS),
-    ] if addr
-}
-
-
-def format_burn_reminder(burn: dict, asset_label: str) -> str:
-    request_id = html.escape(str(burn.get("request_id", "")))
-    user = html.escape(burn.get("user", ""))
-    amount = html.escape(f"{burn.get('amount', 0):,.4f}")
-    tx_hash = html.escape(burn.get("tx_hash") or "")
-    days_elapsed = (int(time.time() * 1000) - burn["requested_at_ms"]) / 86_400_000
-
-    lines = [
-        f"⏳ {html.escape(asset_label)} redemption payout due — requested {days_elapsed:.1f} days ago",
-        f"Request ID: {request_id}",
-        f"Investor:   {user}",
-        f"Amount:     {amount} {html.escape(asset_label)}",
-    ]
-    if tx_hash:
-        lines.append(f'Tx hash: <a href="https://bscscan.com/tx/{tx_hash}">{tx_hash}</a>')
-    lines.append("@daryllty")
-    return "\n".join(lines)
-
-
-async def poll_burn_requests(bot: Bot, state: dict) -> None:
-    now_ms = int(time.time() * 1000)
-    deadline_ms = BURN_REMINDER_DAYS * 86_400_000
-
-    head = get_current_block_number(BURN_WATCH_RPC_URL)
-    if head is None:
-        logger.error("Burn watch: could not reach BSC RPC, skipping this cycle")
-        return
-    # The RPC URL load-balances across nodes that can trail each other by a few
-    # blocks; scanning up to the reported head can hit "beyond current head".
-    safe_head = head - BURN_WATCH_HEAD_LAG_BLOCKS
-
-    for asset_label, contract in BURN_WATCH_CONTRACTS.items():
-        cursor = state["burn_watch_cursors"].get(contract)
-        if cursor is None:
-            cursor = max(safe_head - BURN_WATCH_LOOKBACK_BLOCKS, 0)
-        if cursor > safe_head:
-            continue  # nothing new yet
-
-        burns = get_burn_requests(
-            contract, cursor, to_block=safe_head,
-            rpc_url=BURN_WATCH_RPC_URL, max_range_blocks=BURN_WATCH_MAX_RANGE_BLOCKS,
-        )
-        if burns is None:
-            # Scan failed: keep (or seed) the cursor so the same range is retried next cycle.
-            state["burn_watch_cursors"][contract] = cursor
-            logger.warning(f"Burn watch: {asset_label} scan failed, will retry from block {cursor}")
-            continue
-        for burn in burns:
-            key = f"{contract}:{burn['request_id']}"
-            if key not in state["pending_burns"]:
-                state["pending_burns"][key] = {
-                    **burn, "contract": contract, "asset_label": asset_label, "alerted": False,
-                }
-                logger.info(f"Burn watch: new requestBurn detected — {asset_label} request {burn['request_id']}")
-
-        state["burn_watch_cursors"][contract] = safe_head + 1
-
-    for key, burn in list(state["pending_burns"].items()):
-        if burn.get("alerted"):
-            continue
-        if now_ms - burn["requested_at_ms"] >= deadline_ms:
-            try:
-                await send_alert_with_poll(
-                    bot, format_burn_reminder(burn, burn["asset_label"]), state,
-                    renotify_seconds=BURN_RENOTIFY_SECONDS,
-                )
-                burn["alerted"] = True
-                logger.info(f"Burn watch: T+{BURN_REMINDER_DAYS}d reminder sent for {key}")
-            except TelegramError as e:
-                logger.error(f"Failed to send burn reminder for {key}: {e}")
-
-    save_state(STATE_FILE, state)
 
 
 async def main():
@@ -578,24 +426,19 @@ async def main():
     logger.info("Fireblocks testnet SDK initialised")
 
     state = load_state(STATE_FILE)
-    logger.info(f"Resuming from last_checked_ms={state['last_checked_ms']}, pending polls={len(state['pending_polls'])}")
+    logger.info(f"State loaded, pending polls={len(state['pending_polls'])}")
 
     scheduler = AsyncIOScheduler(job_defaults={"misfire_grace_time": 60})
 
     sgt = pytz.timezone("Asia/Singapore")
-    scheduler.add_job(
-        poll_mainnet_interval,
-        "interval",
-        seconds=300,
-        kwargs={"bot": bot, "sdk": sdk, "state": state},
-        id="mainnet_interval_poll",
-        next_run_time=datetime.datetime.now() + datetime.timedelta(seconds=10),
-    )
+    # The 5-minute per-transaction poll (mainnet_interval_poll) was retired 21 Dec 2026:
+    # this one daily summary covers the same vaults (Daryl).
     scheduler.add_job(
         daily_mainnet_check,
-        CronTrigger(day_of_week="mon-fri", hour=15, minute=30, timezone=sgt),
+        CronTrigger(day_of_week="sun-fri", hour=DAILY_CHECK_HOUR, minute=0, timezone=sgt),
         kwargs={"bot": bot, "sdk": sdk, "state": state},
         id="fireblocks_poll_mainnet",
+        misfire_grace_time=1800,
     )
     if TESTNET_NOTIFICATIONS_ENABLED:
         scheduler.add_job(
@@ -624,7 +467,7 @@ async def main():
 
     scheduler.add_job(
         send_sweep_reminder,
-        CronTrigger(day_of_week="mon-fri", hour=16, minute=0, timezone=sgt),
+        CronTrigger(day_of_week="mon-fri", hour=16, minute="0-25/5", timezone=sgt),
         kwargs={"bot": bot, "sdk": sdk, "state": state},
         id="sweep_reminder",
     )
@@ -641,17 +484,7 @@ async def main():
     else:
         logger.info("Ascent daily report disabled — REPORT_DM_CHAT_ID not set")
 
-    if BURN_WATCH_CONTRACTS:
-        scheduler.add_job(
-            poll_burn_requests,
-            "interval",
-            seconds=300,
-            kwargs={"bot": bot, "state": state},
-            id="burn_watch_poll",
-            next_run_time=datetime.datetime.now() + datetime.timedelta(seconds=20),
-        )
-    else:
-        logger.info("Burn-request watch disabled — no FundController contract addresses configured")
+    # Burn-request watch (rAI/rSTR/rAIX requestBurn reminders) retired 21 Dec 2026 (Daryl).
 
     if LARK_OUTFLOW_WEBHOOK_URL and OUTFLOW_DEST_ADDRESSES:
         # Sweep window only: every minute 16:00-16:30 SGT, Mon-Fri (holidays not skipped).
@@ -668,8 +501,10 @@ async def main():
     scheduler.start()
 
     testnet_status = "enabled" if TESTNET_NOTIFICATIONS_ENABLED else "disabled"
-    burn_watch_status = f"watching {', '.join(BURN_WATCH_CONTRACTS)}" if BURN_WATCH_CONTRACTS else "disabled"
-    logger.info(f"Running. Mainnet interval poll every 5min, daily check Mon-Fri 15:30 SGT, sweep reminder Mon-Fri 16:00 SGT, ack check every 5s, burn-request watch every 5min ({burn_watch_status}). Testnet notifications: {testnet_status}.")
+    logger.info(
+        "Running. Daily vault check Sun-Fri 16:00 SGT, sweep reminder Mon-Fri 16:00-16:25 every 5 min "
+        f"({', '.join(l for l, _ in SWEEP_VAULTS)}), ack check every 5s. Testnet notifications: {testnet_status}."
+    )
 
     try:
         await asyncio.Event().wait()

@@ -1,5 +1,7 @@
 # Handoff: bAI/bAIX Ascent daily report
 
+> **21 Dec 2026 update.** The report now lists console **mint batches** (vault 32/36 mint calls, joined to sweeps by request ID), not sweeps by sweep time, so it matches the console. Also that day: the 5-minute poll and the burn watch were retired, the daily check moved to Sun-Fri 16:00, and the sweep reminder now runs every 5 min 16:00-16:25 over rAI/rAIX/AI/AIX. Current behaviour is in `CLAUDE.md`. The notes below are the 10-15 Dec history. Item 3 (holidays) is closed: Daryl wants every job to keep running on holidays. Item 4 (console reconciliation) is closed by the mint-batch report. Item 5 (log level) is done: INFO.
+
 **Date:** 10 to 11 Dec 2026
 **Focus:** Daily Ascent submission for bAI/bAIX subscriptions, built into `fireblocks-monitor`
 
