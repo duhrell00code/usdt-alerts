@@ -435,7 +435,8 @@ async def main():
     # this one daily summary covers the same vaults (Daryl).
     scheduler.add_job(
         daily_mainnet_check,
-        CronTrigger(day_of_week="sun-fri", hour=DAILY_CHECK_HOUR, minute=0, timezone=sgt),
+        # Not "sun-fri": APScheduler weeks run mon=0..sun=6, so that range is backwards and crashes startup.
+        CronTrigger(day_of_week="mon-fri,sun", hour=DAILY_CHECK_HOUR, minute=0, timezone=sgt),
         kwargs={"bot": bot, "sdk": sdk, "state": state},
         id="fireblocks_poll_mainnet",
         misfire_grace_time=1800,
