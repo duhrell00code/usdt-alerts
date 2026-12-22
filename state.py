@@ -7,9 +7,15 @@ LOOKBACK_MS = 10 * 60 * 1000  # 10 minutes — covers any transactions missed du
 
 
 def load_state(path: str) -> dict:
+    data = None
     if os.path.exists(path):
-        with open(path) as f:
-            data = json.load(f)
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            os.replace(path, f"{path}.corrupt")  # keep it for a look, start clean rather than crash-loop
+            data = None
+    if data is not None:
         data.setdefault("last_checked_ms", _now_ms() - LOOKBACK_MS)
         data.setdefault("rai_redemption_last_checked_ms", _now_ms() - LOOKBACK_MS)
         data.setdefault("raix_redemption_last_checked_ms", _now_ms() - LOOKBACK_MS)
@@ -43,8 +49,11 @@ def load_state(path: str) -> dict:
 
 
 def save_state(path: str, state: dict) -> None:
-    with open(path, "w") as f:
-        json.dump(state, f)
+    # write-then-rename, so a crash mid-write can't leave a half-written file on the volume
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, default=str)
+    os.replace(tmp, path)
 
 
 def _now_ms() -> int:

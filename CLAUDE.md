@@ -47,10 +47,12 @@ Single-process asyncio app with one `AsyncIOScheduler`. Jobs as of 21 Dec 2026 (
 4. **`send_sweep_reminder`** — cron **Mon–Fri every 5 min, 16:00–16:25 SGT**. Reads `SWEEP_VAULTS` (rAI 4, rAIX 17, AI 29, AIX 33) fresh each run and posts a plain message (no poll) listing any vault ≥ `SWEEP_THRESHOLD_USDT` (99). Stops by itself once everything is swept. A Fireblocks read failure is posted once a day (`state["sweep_unread_notified"]`).
 5. **`send_daily_ascent_report`** — cron Mon–Fri 16:05 SGT (see the Ascent section).
 6. **`poll_outflows`** — every minute 16:00–16:30 SGT Mon–Fri (see the outflow section).
+7. **`daily_tracker`** (`daily_tracker.py`, 22 Dec 2026) — every 5 min 09:00–17:55 Mon–Fri, skipped on SG public holidays (`sg_holidays.json`, helpers in `sg_calendar.py`). Daryl's personal AI/AIX daily-close DM (`REPORT_DM_CHAT_ID`): mint batches, swept-not-minted, FOMO push, Ascent report, May doc/email buttons, deadline nudges. Button taps arrive as `callback_query` through `check_unacknowledged_polls`.
+   - **Redemptions** (`redemptions.py`): pending AI/AIX burn requests read directly from the fund contracts (`nextBurnRequestId()`, `burnRequests(id)`, `nav()` via eth_call on bsc-dataseed, so no event logs and no gaps after downtime). Shows each pending request with its due date (before 16:00 on a business day counts from that day, else next business day; +5 business days, weekends and SG holidays skipped), vault 30/34 balance vs estimated USDT owed (amount × current NAV; the console uses the execution-date NAV), and requests settled today. 10:00 nudge for anything overdue / due today / due next business day. A new request gets a ready-to-copy "Draft for Nathan" DM with Sent / Not needed buttons (never sent to Nathan by the bot).
 
 Public holidays are not skipped by any job (Daryl, 21 Dec 2026: keep running).
 
-State is a single JSON file (`STATE_FILE`, default `state.json`). Live keys: `testnet_last_checked_ms`, `update_offset` (Telegram long-poll cursor), `pending_polls` (poll_id → `{sent_at, alert_text, renotify_seconds, options}`), `outflow_watch_since_ms`, `outflow_alerted`, `sweep_unread_notified`. The old cursor keys (`last_checked_ms`, `*_redemption_last_checked_ms`, `interval_last_checked_ms`, `burn_watch_cursors`, `pending_burns`, `fireblocks_fail_*`) are still seeded by `state.py` but no longer read.
+State is a single JSON file (`STATE_FILE`, default `state.json`). **On Railway since 22 Dec 2026 it lives on the volume `worker-volume` mounted at `/data` (`STATE_FILE=/data/state.json`), so it survives deploys.** Writes are write-then-rename; a corrupt file is moved to `*.corrupt` and the bot starts clean. Tracker keys: `tracker`, `sweep_rid_cache`, `redemptions` (`scan_from`, `known`, `drafts`, `seeded`). Live keys: `testnet_last_checked_ms`, `update_offset` (Telegram long-poll cursor), `pending_polls` (poll_id → `{sent_at, alert_text, renotify_seconds, options}`), `outflow_watch_since_ms`, `outflow_alerted`, `sweep_unread_notified`. The old cursor keys (`last_checked_ms`, `*_redemption_last_checked_ms`, `interval_last_checked_ms`, `burn_watch_cursors`, `pending_burns`, `fireblocks_fail_*`) are still seeded by `state.py` but no longer read.
 
 ### Fireblocks tx filtering
 
@@ -99,5 +101,5 @@ State mutations happen inside scheduler jobs and are all single-threaded under a
 ## Deployment notes
 
 - Railway: set `FIREBLOCKS_PRIVATE_KEY` / `TESTNET_FIREBLOCKS_PRIVATE_KEY` with `\n`-escaped newlines (commit `4a12956`).
-- `state.json` is local-only (in `.gitignore`); on Railway the worker starts with empty state and seeds the cursor 10 min back.
+- `state.json` is local-only (in `.gitignore`). On Railway it persists on the `/data` volume (22 Dec 2026); before that every deploy started with empty state. Inspect with `railway volume files --volume worker-volume list /`.
 - Scheduler timezone is `Asia/Singapore` via `pytz`; do not assume UTC.

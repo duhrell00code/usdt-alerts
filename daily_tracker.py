@@ -12,22 +12,25 @@ Ticks itself from Fireblocks (every 5 min, 09:00-17:55 SGT):
   - FOMO push: completed transfers from vault 29/33 to OUTFLOW_DEST_ADDRESSES today, and
     whether the vault is back under CLEARED_USDT.
   - Report sent: set by the 16:05 Ascent job.
+  - Redemptions (see redemptions.py): pending AI/AIX burn requests read from the fund
+    contracts, due dates, vault 30/34 vs estimated USDT owed, settled today.
 Ticked by a button: "Doc + CSV to May" and "May emailed Ascent".
 
-Nudges (each once a day): 11:00 mint, 15:50 FOMO heads-up, 16:20 FOMO not pushed,
-16:30 FOMO missed / May not sent, 17:00 Ascent email not confirmed.
+Nudges (each once a day): 10:00 redemptions due/overdue, 11:00 mint, 15:50 FOMO heads-up,
+16:20 FOMO not pushed, 16:30 FOMO missed / May not sent, 17:00 Ascent email not confirmed.
+A new redemption request gets its own DM: a ready-to-copy draft for Nathan with
+"Sent to Nathan" / "Not needed" buttons (Daryl decides whether to forward it).
 
-State: state["tracker"] (today's message id, manual ticks, nudges sent) and
-state["sweep_rid_cache"] (sweep txHash -> request ID; receipts never change). Railway wipes
-state.json on deploy, so a mid-day deploy starts a fresh message and loses the button ticks.
+State: state["tracker"] (today's message id, manual ticks, nudges sent),
+state["sweep_rid_cache"] (sweep txHash -> request ID; receipts never change) and
+state["redemptions"] (scan position, seen request IDs, Nathan drafts). Since 22 Dec 2026 the
+state file lives on the Railway volume (/data), so it survives deploys.
 """
 import datetime
 import html
-import json
 import logging
 import os
 from decimal import Decimal
-from pathlib import Path
 
 import pytz
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
@@ -39,6 +42,8 @@ from ascent_report import (
 )
 from fireblocks_client import get_vault_balance
 from outflow_watch import fetch_outflows, _completed_ms
+import redemptions
+from sg_calendar import sg_holiday
 
 logger = logging.getLogger(__name__)
 
@@ -47,16 +52,7 @@ REDEEM_SELECTOR = "0x4c7cc59b"
 MINT_LOOKBACK_DAYS = 21       # longer than the sweep lookback, so an old sweep's mint is still seen
 CLEARED_USDT = 1              # a receiving vault under this counts as pushed (dust stays behind)
 CLASS = {"bAI": "AI", "bAIX": "AIX"}
-HOLIDAYS_FILE = Path(__file__).resolve().parent / "sg_holidays.json"
 MANUAL_ITEMS = [("may", "Doc + CSV to May", "16:30"), ("email", "May emailed Ascent", "17:00")]
-
-
-def sg_holiday(day: datetime.date) -> str | None:
-    try:
-        return json.loads(HOLIDAYS_FILE.read_text())["sg_public_holidays"].get(day.isoformat())
-    except Exception as e:
-        logger.error(f"Tracker: couldn't read {HOLIDAYS_FILE.name}: {e}")
-        return None
 
 
 def _ms(dt: datetime.datetime) -> int:
@@ -121,7 +117,8 @@ def _pushed(data: dict, product: str) -> list[tuple[int, str]]:
     return [(t, str(tx.get("amount"))) for t, _, tx in data["outflows"] if (tx.get("source") or {}).get("id") == vault_id]
 
 
-def render(day: datetime.date, data: dict, trk: dict, now: datetime.datetime) -> str:
+def render(day: datetime.date, data: dict, trk: dict, now: datetime.datetime,
+           red: dict | None = None, rstate: dict | None = None) -> str:
     e = html.escape
     L = [f"<b>{day:%a %d %b} - AI/AIX daily close</b>", ""]
 
@@ -143,8 +140,10 @@ def render(day: datetime.date, data: dict, trk: dict, now: datetime.datetime) ->
                   f"{datetime.datetime.fromtimestamp(u['time'] / 1000, SGT):%d %b %H:%M}" for u in p["unminted"]]
     redeems = [(product, r) for product, p in data["products"].items() for r in p["redeems"]]
     if redeems:
-        L += ["", "<b>Redemptions</b>"]
+        L += ["", "<b>Redeem batches submitted today</b>"]
         L += [f"[x] {_hhmm(r['time'])} {CLASS[product]} {e(r['note'][:60])}" for product, r in redeems]
+    if rstate is not None:
+        L += redemptions.render_lines(red, rstate, day)
 
     L += ["", "<b>FOMO push</b> (by 16:30)"]
     for product, vault_id in RECEIVING_VAULTS:
@@ -176,10 +175,14 @@ def keyboard(day: datetime.date, trk: dict) -> InlineKeyboardMarkup:
     ] for key, label, _ in MANUAL_ITEMS])
 
 
-def nudges(now: datetime.datetime, data: dict, trk: dict) -> list[tuple[str, str]]:
+def nudges(now: datetime.datetime, data: dict, trk: dict, red: dict | None = None) -> list[tuple[str, str]]:
     """(key, text) for every nudge due now and not sent yet today."""
     hm = now.strftime("%H:%M")
     out = []
+    if hm >= "10:00" and "red_1000" not in trk["nudged"]:
+        msg = redemptions.due_nudge(red, now)
+        if msg:
+            out.append(("red_1000", msg))
     left = {CLASS[p]: data["balances"][p] for p, _ in RECEIVING_VAULTS if data["balances"][p] >= CLEARED_USDT}
     left_txt = ", ".join(f"{c} {b:,.2f}" for c, b in left.items())
     if hm >= "11:00":
@@ -229,13 +232,57 @@ async def refresh(bot, sdk, state: dict, chat_id: str, now: datetime.datetime | 
             await _send(bot, chat_id, trk, f"Tracker couldn't read Fireblocks ({str(e)[:150]}). Check the console; retrying every 5 min.")
         return
     trk["read_fail_notified"] = False
-    _last_data[day.isoformat()] = data
 
-    text = render(day, data, trk, now)
+    rstate = state.setdefault("redemptions", {})
+    try:
+        red = await asyncio.to_thread(redemptions.collect, sdk, rstate, now)
+    except Exception as e:
+        logger.error(f"Tracker: redemption read failed: {e}")
+        red = None
+    _last_data[day.isoformat()] = (data, red)
+
+    text = render(day, data, trk, now, red, rstate)
     await _show(bot, chat_id, trk, text, day)
-    for key, msg in nudges(now, data, trk):
+    for key, msg in nudges(now, data, trk, red):
         if await _send(bot, chat_id, trk, msg):
             trk["nudged"].append(key)
+    if red is not None:
+        await _send_drafts(bot, chat_id, red, rstate)
+
+
+def _draft_keyboard(did: str, status: str | None) -> InlineKeyboardMarkup:
+    if status:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("Undo", callback_data=f"red|undo|{did}")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Sent to Nathan", callback_data=f"red|sent|{did}"),
+                                  InlineKeyboardButton("Not needed", callback_data=f"red|skip|{did}")]])
+
+
+def _draft_html(d: dict) -> str:
+    status = {"sent": f"Marked: sent to Nathan {d.get('at', '')}",
+              "skip": f"Marked: not needed {d.get('at', '')}"}.get(d.get("status"), "")
+    return (f"<b>Draft for Nathan</b> ({d['product']} redemption {', '.join(map(str, d['ids']))}). "
+            f"Tap to copy, or mark it not needed if the cash comes from elsewhere:\n"
+            f"<pre>{html.escape(d['text'])}</pre>" + (f"\n<i>{status}</i>" if status else ""))
+
+
+async def _send_drafts(bot, chat_id: str, red: dict, rstate: dict) -> None:
+    drafts = rstate.setdefault("drafts", {})
+    for label, reqs in redemptions.new_requests(red, rstate).items():
+        ids = [r["id"] for r in reqs]
+        did = f"{label}-{ids[0]}-{ids[-1]}"
+        d = {"product": label, "ids": ids, "status": None, "at": "",
+             "text": redemptions.draft_text(label, reqs, red[label]), "message_id": None}
+        try:
+            msg = await bot.send_message(chat_id=chat_id, text=_draft_html(d), parse_mode="HTML",
+                                         reply_markup=_draft_keyboard(did, None))
+            d["message_id"] = msg.message_id
+        except TelegramError as e:
+            logger.error(f"Tracker: Nathan draft for {did} failed: {e}")
+        drafts[did] = d
+    # forget drafts whose requests have all been settled
+    floor = rstate.get("scan_from", {})
+    for did in [k for k, d in drafts.items() if max(d["ids"]) < floor.get(d["product"], 0)]:
+        del drafts[did]
 
 
 async def _show(bot, chat_id: str, trk: dict, text: str, day: datetime.date) -> None:
@@ -273,13 +320,15 @@ async def mark_report_sent(state: dict) -> None:
 
 
 async def handle_callback(bot, sdk, state: dict, query, chat_id: str) -> bool:
-    """Button taps on the tracker. Returns True if the update was ours."""
-    if not (query.data or "").startswith("trk|"):
+    """Button taps on the tracker and the Nathan drafts. Returns True if the update was ours."""
+    if not (query.data or "").startswith(("trk|", "red|")):
         return False
-    _, key, day = query.data.split("|")
     if str(query.from_user.id) != str(chat_id):
         await query.answer("Not yours.")
         return True
+    if query.data.startswith("red|"):
+        return await _draft_callback(bot, sdk, state, query, chat_id)
+    _, key, day = query.data.split("|")
     trk = state.get("tracker")
     if not trk or trk.get("date") != day:
         await query.answer("That's an old tracker.")
@@ -287,10 +336,39 @@ async def handle_callback(bot, sdk, state: dict, query, chat_id: str) -> bool:
     now = datetime.datetime.now(SGT)
     trk["manual"][key] = None if trk["manual"].get(key) else now.strftime("%H:%M")
     await query.answer("Updated")
-    data = _last_data.get(day)
-    if data:
-        await _show(bot, chat_id, trk, render(now.date(), data, trk, now), now.date())
+    await _redraw(bot, sdk, state, chat_id, now)
+    return True
+
+
+async def _redraw(bot, sdk, state: dict, chat_id: str, now: datetime.datetime) -> None:
+    trk = state.get("tracker")
+    if not trk or trk.get("date") != now.date().isoformat():
+        return
+    cached = _last_data.get(now.date().isoformat())
+    if cached:
+        data, red = cached
+        await _show(bot, chat_id, trk, render(now.date(), data, trk, now, red, state.get("redemptions", {})), now.date())
     else:
         trk["last_text"] = ""
         await refresh(bot, sdk, state, chat_id, now)
+
+
+async def _draft_callback(bot, sdk, state: dict, query, chat_id: str) -> bool:
+    _, action, did = query.data.split("|", 2)
+    d = state.get("redemptions", {}).get("drafts", {}).get(did)
+    if not d:
+        await query.answer("That request has been settled.")
+        return True
+    now = datetime.datetime.now(SGT)
+    d["status"] = None if action == "undo" else action
+    d["at"] = "" if action == "undo" else now.strftime("%d %b %H:%M")
+    await query.answer("Updated")
+    try:
+        await bot.edit_message_text(chat_id=chat_id, message_id=query.message.message_id, text=_draft_html(d),
+                                    parse_mode="HTML", reply_markup=_draft_keyboard(did, d["status"]))
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            logger.error(f"Tracker: draft edit rejected: {e}")
+    if now.weekday() < 5:
+        await _redraw(bot, sdk, state, chat_id, now)
     return True
