@@ -1,0 +1,296 @@
+"""Daryl's personal AI/AIX daily-close tracker (built 22 Dec 2026).
+
+One Telegram DM per working day (Mon-Fri, not on SG public holidays) that edits itself
+as the day's steps happen. Editing a message doesn't notify, so deadline nudges are
+sent as separate short replies to it.
+
+Ticks itself from Fireblocks (every 5 min, 09:00-17:55 SGT):
+  - Mint batch per product: CONTRACT_CALL from the mint vault (AI 32, AIX 36), see ascent_report.
+  - Swept but not minted: sweeps of the last SWEEP_LOOKBACK_DAYS whose request ID is in no
+    completed mint batch (request ID read from the sweep receipt; cached in state).
+  - Redemption batches: "Redeem batch" calls (selector 0x4c7cc59b) from the mint vaults.
+  - FOMO push: completed transfers from vault 29/33 to OUTFLOW_DEST_ADDRESSES today, and
+    whether the vault is back under CLEARED_USDT.
+  - Report sent: set by the 16:05 Ascent job.
+Ticked by a button: "Doc + CSV to May" and "May emailed Ascent".
+
+Nudges (each once a day): 11:00 mint, 15:50 FOMO heads-up, 16:20 FOMO not pushed,
+16:30 FOMO missed / May not sent, 17:00 Ascent email not confirmed.
+
+State: state["tracker"] (today's message id, manual ticks, nudges sent) and
+state["sweep_rid_cache"] (sweep txHash -> request ID; receipts never change). Railway wipes
+state.json on deploy, so a mid-day deploy starts a fresh message and loses the button ticks.
+"""
+import datetime
+import html
+import json
+import logging
+import os
+from decimal import Decimal
+from pathlib import Path
+
+import pytz
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
+from telegram.error import BadRequest, TelegramError
+
+from ascent_report import (
+    PRODUCTS, RECEIVING_VAULTS, SWEEP_LOOKBACK_DAYS, RPC_BATCH_SIZE,
+    _call_data, decode_mint, fetch_sweeps, fetch_vault_calls, sweep_request_ids,
+)
+from fireblocks_client import get_vault_balance
+from outflow_watch import fetch_outflows, _completed_ms
+
+logger = logging.getLogger(__name__)
+
+SGT = pytz.timezone("Asia/Singapore")
+REDEEM_SELECTOR = "0x4c7cc59b"
+MINT_LOOKBACK_DAYS = 21       # longer than the sweep lookback, so an old sweep's mint is still seen
+CLEARED_USDT = 1              # a receiving vault under this counts as pushed (dust stays behind)
+CLASS = {"bAI": "AI", "bAIX": "AIX"}
+HOLIDAYS_FILE = Path(__file__).resolve().parent / "sg_holidays.json"
+MANUAL_ITEMS = [("may", "Doc + CSV to May", "16:30"), ("email", "May emailed Ascent", "17:00")]
+
+
+def sg_holiday(day: datetime.date) -> str | None:
+    try:
+        return json.loads(HOLIDAYS_FILE.read_text())["sg_public_holidays"].get(day.isoformat())
+    except Exception as e:
+        logger.error(f"Tracker: couldn't read {HOLIDAYS_FILE.name}: {e}")
+        return None
+
+
+def _ms(dt: datetime.datetime) -> int:
+    return int(dt.timestamp() * 1000)
+
+
+def _hhmm(ms: int) -> str:
+    return datetime.datetime.fromtimestamp(ms / 1000, SGT).strftime("%H:%M")
+
+
+def collect(sdk, now: datetime.datetime, rid_cache: dict) -> dict:
+    """Everything the tracker shows, read from Fireblocks (+ receipts for new sweeps).
+    Raises on a Fireblocks/RPC failure; the caller keeps the last good message."""
+    now_ms = _ms(now)
+    day_start = _ms(SGT.localize(datetime.datetime(now.year, now.month, now.day)))
+    out = {"products": {}, "outflows": [], "balances": {}}
+
+    for product, mint_vault, operator_vault, wrapper in PRODUCTS:
+        minted_rids, batches, redeems = set(), [], []
+        for tx in fetch_vault_calls(sdk, mint_vault, now_ms - MINT_LOOKBACK_DAYS * 86_400_000, now_ms + 1):
+            items = decode_mint(tx)
+            if items:
+                minted_rids |= {it["request_id"] for it in items}
+                if tx["createdAt"] >= day_start:
+                    batches.append({"name": items[0]["batch"], "time": tx["createdAt"], "items": items})
+            elif _call_data(tx).startswith(REDEEM_SELECTOR) and tx["createdAt"] >= day_start:
+                redeems.append({"note": tx.get("note") or "Redeem batch", "time": tx["createdAt"]})
+
+        sweeps = fetch_sweeps(sdk, operator_vault, now_ms - SWEEP_LOOKBACK_DAYS * 86_400_000, now_ms + 1)
+        todo = [s for s in sweeps if s["tx"]["txHash"] not in rid_cache]
+        for i in range(0, len(todo), RPC_BATCH_SIZE):
+            rid_cache.update(sweep_request_ids(todo[i:i + RPC_BATCH_SIZE], wrapper))
+        amount_by_rid = {rid_cache[s["tx"]["txHash"]]: s for s in sweeps if rid_cache.get(s["tx"]["txHash"]) is not None}
+
+        for b in batches:
+            amts = [amount_by_rid[it["request_id"]]["amount"] for it in b["items"] if it["request_id"] in amount_by_rid]
+            b["usdt"] = sum(amts, Decimal(0)) if len(amts) == len(b["items"]) else None
+        unminted = sorted(
+            ({"rid": rid, "amount": s["amount"], "time": s["tx"]["createdAt"]}
+             for rid, s in amount_by_rid.items() if rid not in minted_rids),
+            key=lambda u: u["rid"])
+        out["products"][product] = {"batches": batches, "redeems": redeems, "unminted": unminted,
+                                    "day_start": day_start}
+
+    flows = fetch_outflows(sdk, day_start)
+    if flows is None:
+        raise RuntimeError("Fireblocks outflow read failed")
+    out["outflows"] = sorted((_completed_ms(tx), label, tx) for label, tx in flows if _completed_ms(tx) >= day_start)
+    for product, vault_id in RECEIVING_VAULTS:
+        bal = get_vault_balance(sdk, vault_id, os.getenv("ASSET_ID", "BNB_BSC_USDT"))
+        if bal is None:
+            raise RuntimeError(f"Fireblocks balance read failed for vault {vault_id}")
+        out["balances"][product] = bal
+    return out
+
+
+_last_data: dict = {}  # in memory only: lets a button tap redraw without re-reading Fireblocks
+
+
+def _pushed(data: dict, product: str) -> list[tuple[int, str]]:
+    vault_id = dict(RECEIVING_VAULTS)[product]
+    return [(t, str(tx.get("amount"))) for t, _, tx in data["outflows"] if (tx.get("source") or {}).get("id") == vault_id]
+
+
+def render(day: datetime.date, data: dict, trk: dict, now: datetime.datetime) -> str:
+    e = html.escape
+    L = [f"<b>{day:%a %d %b} - AI/AIX daily close</b>", ""]
+
+    L.append("<b>Mint</b> (by 11:00)")
+    for product, p in data["products"].items():
+        cls = CLASS[product]
+        for b in p["batches"]:
+            usdt = f"{b['usdt']:,.2f} USDT" if b["usdt"] is not None else "USDT ?"
+            L.append(f"[x] {_hhmm(b['time'])} {cls} {e(b['name'])}: {len(b['items'])} item(s), {usdt}")
+        due = [u for u in p["unminted"] if u["time"] < p["day_start"]]
+        if not p["batches"] and not due:
+            L.append(f"[x] {cls}: nothing to mint")
+        elif not p["batches"]:
+            L.append(f"[ ] {cls}: {len(due)} waiting to be minted")
+    for product, p in data["products"].items():
+        if p["unminted"]:
+            L.append(f"[!] Swept, not minted ({CLASS[product]}), request ID / USDT / swept:")
+            L += [f"    {u['rid']}: {u['amount']:,.2f}, "
+                  f"{datetime.datetime.fromtimestamp(u['time'] / 1000, SGT):%d %b %H:%M}" for u in p["unminted"]]
+    redeems = [(product, r) for product, p in data["products"].items() for r in p["redeems"]]
+    if redeems:
+        L += ["", "<b>Redemptions</b>"]
+        L += [f"[x] {_hhmm(r['time'])} {CLASS[product]} {e(r['note'][:60])}" for product, r in redeems]
+
+    L += ["", "<b>FOMO push</b> (by 16:30)"]
+    for product, vault_id in RECEIVING_VAULTS:
+        cls, bal = CLASS[product], data["balances"][product]
+        pushes = _pushed(data, product)
+        for t, amt in pushes:
+            L.append(f"[x] {_hhmm(t)} {cls} pushed {e(amt)} USDT")
+        if bal >= CLEARED_USDT:
+            L.append(f"[ ] {cls} vault {vault_id}: {bal:,.2f} USDT to push")
+        elif not pushes:
+            L.append(f"[x] {cls} vault {vault_id}: empty, nothing to push")
+        else:
+            L.append(f"[x] {cls} vault {vault_id} cleared")
+
+    L += ["", "<b>Ascent</b>"]
+    rs = trk.get("report_sent")
+    L.append(f"[x] {rs} Report sent (minted.csv)" if rs else "[ ] Report (16:05)")
+    for key, label, deadline in MANUAL_ITEMS:
+        t = trk["manual"].get(key)
+        L.append(f"[x] {t} {label}" if t else f"[ ] {label} (by {deadline})")
+    L += ["", f"<i>Updated {now:%H:%M}</i>"]
+    return "\n".join(L)
+
+
+def keyboard(day: datetime.date, trk: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(("Undo: " if trk["manual"].get(key) else "Done: ") + label,
+                             callback_data=f"trk|{key}|{day.isoformat()}")
+    ] for key, label, _ in MANUAL_ITEMS])
+
+
+def nudges(now: datetime.datetime, data: dict, trk: dict) -> list[tuple[str, str]]:
+    """(key, text) for every nudge due now and not sent yet today."""
+    hm = now.strftime("%H:%M")
+    out = []
+    left = {CLASS[p]: data["balances"][p] for p, _ in RECEIVING_VAULTS if data["balances"][p] >= CLEARED_USDT}
+    left_txt = ", ".join(f"{c} {b:,.2f}" for c, b in left.items())
+    if hm >= "11:00":
+        waiting = [CLASS[p] for p, d in data["products"].items()
+                   if not d["batches"] and any(u["time"] < d["day_start"] for u in d["unminted"])]
+        if waiting:
+            out.append(("mint_1100", f"11:00: no mint batch yet for {', '.join(waiting)}. Check with Maker B."))
+    if hm >= "15:50" and left:
+        out.append(("fomo_1550", f"FOMO push due by 16:30: {left_txt} USDT."))
+    if hm >= "16:20" and left:
+        out.append(("fomo_1620", f"16:20 and not pushed yet: {left_txt} USDT. Deadline 16:30."))
+    if hm >= "16:30" and left:
+        out.append(("fomo_1630", f"16:30 FOMO deadline missed: {left_txt} USDT still in the vault(s)."))
+    if hm >= "16:30" and not trk["manual"].get("may"):
+        out.append(("may_1630", "16:30: Doc + CSV not marked as sent to May. Tap Done when it's sent."))
+    if hm >= "17:00" and not trk["manual"].get("email"):
+        out.append(("email_1700", "17:00: Ascent email not marked as sent. Check with May."))
+    return [(k, t) for k, t in out if k not in trk["nudged"]]
+
+
+def _today_tracker(state: dict, day: datetime.date) -> dict:
+    trk = state.get("tracker")
+    if not trk or trk.get("date") != day.isoformat():
+        trk = {"date": day.isoformat(), "message_id": None, "manual": {}, "nudged": [], "last_text": ""}
+        state["tracker"] = trk
+    return trk
+
+
+async def refresh(bot, sdk, state: dict, chat_id: str, now: datetime.datetime | None = None) -> None:
+    import asyncio
+    now = now or datetime.datetime.now(SGT)
+    day = now.date()
+    if now.weekday() >= 5:
+        return
+    holiday = sg_holiday(day)
+    if holiday:
+        logger.info(f"Tracker: {day} is an SG public holiday ({holiday}), no tracker")
+        return
+    trk = _today_tracker(state, day)
+    cache = state.setdefault("sweep_rid_cache", {})
+    try:
+        data = await asyncio.to_thread(collect, sdk, now, cache)
+    except Exception as e:
+        logger.error(f"Tracker: data read failed, keeping the last message: {e}")
+        if not trk.get("read_fail_notified"):
+            trk["read_fail_notified"] = True
+            await _send(bot, chat_id, trk, f"Tracker couldn't read Fireblocks ({str(e)[:150]}). Check the console; retrying every 5 min.")
+        return
+    trk["read_fail_notified"] = False
+    _last_data[day.isoformat()] = data
+
+    text = render(day, data, trk, now)
+    await _show(bot, chat_id, trk, text, day)
+    for key, msg in nudges(now, data, trk):
+        if await _send(bot, chat_id, trk, msg):
+            trk["nudged"].append(key)
+
+
+async def _show(bot, chat_id: str, trk: dict, text: str, day: datetime.date) -> None:
+    body = text.rsplit("\n", 1)[0]  # ignore the "Updated" line when deciding whether to edit
+    if trk["message_id"] and body == trk.get("last_text"):
+        return
+    try:
+        if trk["message_id"]:
+            await bot.edit_message_text(chat_id=chat_id, message_id=trk["message_id"], text=text,
+                                        parse_mode="HTML", reply_markup=keyboard(day, trk))
+        else:
+            msg = await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keyboard(day, trk))
+            trk["message_id"] = msg.message_id
+        trk["last_text"] = body
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            logger.error(f"Tracker: Telegram rejected the update: {e}")
+    except TelegramError as e:
+        logger.error(f"Tracker: Telegram error: {e}")
+
+
+async def _send(bot, chat_id: str, trk: dict, text: str) -> bool:
+    try:
+        reply = ReplyParameters(message_id=trk["message_id"], allow_sending_without_reply=True) if trk.get("message_id") else None
+        await bot.send_message(chat_id=chat_id, text=text, reply_parameters=reply)
+        return True
+    except TelegramError as e:
+        logger.error(f"Tracker: nudge failed: {e}")
+        return False
+
+
+async def mark_report_sent(state: dict) -> None:
+    now = datetime.datetime.now(SGT)
+    _today_tracker(state, now.date())["report_sent"] = now.strftime("%H:%M")
+
+
+async def handle_callback(bot, sdk, state: dict, query, chat_id: str) -> bool:
+    """Button taps on the tracker. Returns True if the update was ours."""
+    if not (query.data or "").startswith("trk|"):
+        return False
+    _, key, day = query.data.split("|")
+    if str(query.from_user.id) != str(chat_id):
+        await query.answer("Not yours.")
+        return True
+    trk = state.get("tracker")
+    if not trk or trk.get("date") != day:
+        await query.answer("That's an old tracker.")
+        return True
+    now = datetime.datetime.now(SGT)
+    trk["manual"][key] = None if trk["manual"].get(key) else now.strftime("%H:%M")
+    await query.answer("Updated")
+    data = _last_data.get(day)
+    if data:
+        await _show(bot, chat_id, trk, render(now.date(), data, trk, now), now.date())
+    else:
+        trk["last_text"] = ""
+        await refresh(bot, sdk, state, chat_id, now)
+    return True

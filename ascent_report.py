@@ -196,19 +196,36 @@ def block_times(block_numbers: set[int]) -> dict[int, int]:
     return {b: int(r["timestamp"], 16) for b, r in zip(blocks, results)}
 
 
-def request_ids_for(sweeps: list[dict], wrapper: str) -> dict[int, dict]:
-    """request ID -> sweep, from each sweep's receipt (wrapper event: topics[1] = sweep id,
-    topics[2] = request ID)."""
+def sweep_request_ids(sweeps: list[dict], wrapper: str) -> dict[str, int | None]:
+    """sweep txHash -> request ID (None if the receipt has no matching wrapper event),
+    from each sweep's receipt (wrapper event: topics[1] = sweep id, topics[2] = request ID)."""
     receipts = _rpc_batch("eth_getTransactionReceipt", [[s["tx"]["txHash"]] for s in sweeps])
-    out = {}
+    out: dict[str, int | None] = {}
     for s, receipt in zip(sweeps, receipts):
+        out[s["tx"]["txHash"]] = None
         if receipt.get("status") != "0x1":
             continue
         for log in receipt.get("logs", []):
             t = log.get("topics", [])
             if log.get("address", "").lower() == wrapper and len(t) >= 3 and t[1].lower() == s["sweep_id"]:
-                out[int(t[2], 16)] = s
+                out[s["tx"]["txHash"]] = int(t[2], 16)
                 break
+    return out
+
+
+def request_ids_for(sweeps: list[dict], wrapper: str) -> dict[int, dict]:
+    """request ID -> sweep."""
+    by_hash = {s["tx"]["txHash"]: s for s in sweeps}
+    return {rid: by_hash[h] for h, rid in sweep_request_ids(sweeps, wrapper).items() if rid is not None}
+
+
+def fetch_sweeps(sdk, operator_vault: str, start_ms: int, end_ms: int) -> list[dict]:
+    """Sweep calls from an operator vault, as {tx, amount, sweep_id}."""
+    out = []
+    for tx in fetch_vault_calls(sdk, operator_vault, start_ms, end_ms):
+        info = sweep_info(tx)
+        if info:
+            out.append({"tx": tx, "amount": info[0], "sweep_id": info[1]})
     return out
 
 
@@ -222,12 +239,7 @@ def build_rows(sdk, cutoff_date: datetime.date) -> list[dict]:
         if not items:
             continue
 
-        sweeps = []
-        lookback_ms = start_ms - SWEEP_LOOKBACK_DAYS * 86_400_000
-        for tx in fetch_vault_calls(sdk, operator_vault, lookback_ms, end_ms):
-            info = sweep_info(tx)
-            if info:
-                sweeps.append({"tx": tx, "amount": info[0], "sweep_id": info[1]})
+        sweeps = fetch_sweeps(sdk, operator_vault, start_ms - SWEEP_LOOKBACK_DAYS * 86_400_000, end_ms)
 
         # Newest sweeps first, a chunk at a time, until every minted request ID is found.
         wanted = {it["request_id"] for it in items}

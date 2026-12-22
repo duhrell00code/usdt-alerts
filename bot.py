@@ -52,6 +52,7 @@ from fireblocks_client import (
 from state import load_state, save_state
 from ascent_report import send_report as send_ascent_report, RECEIVING_VAULTS
 from outflow_watch import poll_outflows
+import daily_tracker
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -197,11 +198,12 @@ async def poll_fireblocks(
     save_state(STATE_FILE, state)
 
 
-async def check_unacknowledged_polls(bot: Bot, state: dict) -> None:
+async def check_unacknowledged_polls(bot: Bot, state: dict, sdk=None) -> None:
+    """The bot's only getUpdates reader: poll answers, and the daily tracker's buttons."""
     try:
         updates = await bot.get_updates(
             offset=state["update_offset"],
-            allowed_updates=["poll_answer"],
+            allowed_updates=["poll_answer", "callback_query"],
         )
     except TelegramError as e:
         logger.error(f"Failed to fetch updates: {e}")
@@ -209,6 +211,12 @@ async def check_unacknowledged_polls(bot: Bot, state: dict) -> None:
 
     for update in updates:
         state["update_offset"] = update.update_id + 1
+        if update.callback_query and REPORT_DM_CHAT_ID:
+            try:
+                await daily_tracker.handle_callback(bot, sdk, state, update.callback_query, REPORT_DM_CHAT_ID)
+            except TelegramError as e:
+                logger.error(f"Tracker button failed: {e}")
+            continue
         if not update.poll_answer:
             continue
         poll_id = update.poll_answer.poll_id
@@ -395,7 +403,7 @@ async def send_sweep_reminder(bot: Bot, sdk, state: dict) -> None:
         logger.error(f"Failed to send sweep reminder: {e}")
 
 
-async def send_daily_ascent_report(bot: Bot, sdk) -> None:
+async def send_daily_ascent_report(bot: Bot, sdk, state: dict) -> None:
     """Mon–Fri 16:05 SGT: DM the bAI/bAIX console mint batches completed in the window
     that closed at 16:00, as minted.csv + main.csv (see ascent_report.py). Files are
     written to a temp dir; the DM is the record."""
@@ -405,6 +413,9 @@ async def send_daily_ascent_report(bot: Bot, sdk) -> None:
         with tempfile.TemporaryDirectory() as out_dir:
             await send_ascent_report(bot, sdk, today, REPORT_DM_CHAT_ID, out_dir)
         logger.info(f"Ascent report sent for window ending {today} 16:00")
+        await daily_tracker.mark_report_sent(state)
+        await daily_tracker.refresh(bot, sdk, state, REPORT_DM_CHAT_ID)
+        save_state(STATE_FILE, state)
     except Exception as e:
         logger.error(f"Ascent report failed for {today}: {e}")
         try:
@@ -461,7 +472,7 @@ async def main():
         check_unacknowledged_polls,
         "interval",
         seconds=5,
-        kwargs={"bot": bot, "state": state},
+        kwargs={"bot": bot, "state": state, "sdk": sdk},
         id="poll_check",
         next_run_time=datetime.datetime.now(),
     )
@@ -477,11 +488,24 @@ async def main():
         scheduler.add_job(
             send_daily_ascent_report,
             CronTrigger(day_of_week="mon-fri", hour=16, minute=5, timezone=sgt),
-            kwargs={"bot": bot, "sdk": sdk},
+            kwargs={"bot": bot, "sdk": sdk, "state": state},
             id="ascent_daily_report",
             misfire_grace_time=1800,
         )
         logger.info("Ascent daily report: Mon-Fri 16:05 SGT -> DM")
+
+        async def tracker_job():
+            await daily_tracker.refresh(bot, sdk, state, REPORT_DM_CHAT_ID)
+            save_state(STATE_FILE, state)
+
+        # Daryl's personal daily-close tracker (22 Dec 2026): Mon-Fri, quiet on SG holidays.
+        scheduler.add_job(
+            tracker_job,
+            CronTrigger(day_of_week="mon-fri", hour="9-17", minute="*/5", timezone=sgt),
+            id="daily_tracker",
+            misfire_grace_time=240,
+        )
+        logger.info("Daily tracker: Mon-Fri 09:00-17:55 every 5 min -> DM")
     else:
         logger.info("Ascent daily report disabled — REPORT_DM_CHAT_ID not set")
 
