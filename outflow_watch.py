@@ -21,8 +21,11 @@ CLI (run with Railway creds, see HANDOFF.md):
 import argparse
 import asyncio
 import datetime
+import html
 import logging
+import os
 import time
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 import pytz
@@ -55,6 +58,42 @@ def short(value: str) -> str:
     if not value or len(value) <= 12:
         return value or ""
     return f"{value[:6]}...{value[-4:]}"
+
+
+# FOMO Telegram message (22 Dec 2026, Daryl's format, one message per transfer). Sub-account = the FOMO
+# account each vault's USDT lands in: AI vault 29 -> 9079, AIX vault 33 -> 7651.
+FOMO_TG_CHAT_ID = os.getenv("FOMO_TG_CHAT_ID", "").strip()
+FOMO_TG_MENTION = os.getenv("FOMO_TG_MENTION", "CapBridge").strip()  # "@user", "id:123|Name", or plain text
+FOMO_SUBACCOUNTS = dict(p.split(":", 1) for p in os.getenv("FOMO_SUBACCOUNTS", "29:9079,33:7651").split(",") if ":" in p)
+
+
+def _mention_html(spec: str) -> str:
+    if spec.startswith("id:"):
+        uid, _, name = spec[3:].partition("|")
+        return f'<a href="tg://user?id={html.escape(uid.strip())}">{html.escape(name.strip() or "there")}</a>'
+    return html.escape(spec)
+
+
+def _plain_amount(tx: dict) -> str:
+    raw = str((tx.get("amountInfo") or {}).get("amount") or tx.get("amount") or "?")
+    try:
+        d = Decimal(raw)
+    except InvalidOperation:
+        return raw
+    return f"{d:f}".rstrip("0").rstrip(".") if "." in f"{d:f}" else f"{d:f}"
+
+
+def build_fomo_message(tx: dict) -> Optional[str]:
+    """Daryl's FOMO format. None if the source vault has no known sub-account (then nothing is sent)."""
+    sub = FOMO_SUBACCOUNTS.get(str((tx.get("source") or {}).get("id", "")))
+    tx_hash = tx.get("txHash", "")
+    if not sub or not tx_hash:
+        return None
+    explorer = EXPLORER_TX_URLS.get(tx.get("assetId", ""), DEFAULT_EXPLORER_TX_URL)
+    return (f"hi {_mention_html(FOMO_TG_MENTION)}\n\n"
+            f"{_plain_amount(tx)} USDT-BSC has been transferred.\n\n"
+            f"{explorer}{tx_hash} to be deposited into sub-account ending in <b>{html.escape(sub)}</b>.\n\n"
+            f"thank you!")
 
 
 def _completed_ms(tx: dict) -> int:
@@ -127,10 +166,13 @@ def build_card(vault_label: str, tx: dict) -> dict:
     }
 
 
-async def poll_outflows(sdk, state: dict) -> None:
+async def poll_outflows(sdk, state: dict, bot=None) -> None:
     now_ms = int(time.time() * 1000)
     since_ms = state["outflow_watch_since_ms"]
     alerted = state["outflow_alerted"]
+    fomo_sent = state.setdefault("fomo_tg_sent", {})
+    if FOMO_TG_CHAT_ID and "fomo_tg_since_ms" not in state:
+        state["fomo_tg_since_ms"] = now_ms  # first run with the chat set: never replay pushes made before it
     lookback_ms = OUTFLOW_LOOKBACK_HOURS * 3_600_000
 
     outflows = await asyncio.to_thread(fetch_outflows, sdk, now_ms - lookback_ms)
@@ -139,7 +181,20 @@ async def poll_outflows(sdk, state: dict) -> None:
 
     for vault_label, tx in outflows:
         tx_id = tx.get("id")
-        if not tx_id or tx_id in alerted or _completed_ms(tx) < since_ms:
+        if not tx_id or _completed_ms(tx) < since_ms:
+            continue
+        # FOMO Telegram message, deduped on its own so a Lark failure and a Telegram failure retry separately
+        if (bot is not None and FOMO_TG_CHAT_ID and tx_id not in fomo_sent
+                and _completed_ms(tx) >= state.get("fomo_tg_since_ms", now_ms)):
+            text = build_fomo_message(tx)
+            if text:
+                try:
+                    await bot.send_message(chat_id=FOMO_TG_CHAT_ID, text=text, parse_mode="HTML")
+                    fomo_sent[tx_id] = now_ms
+                    logger.info(f"Outflow watch: FOMO Telegram message sent for {tx_id}")
+                except Exception as e:
+                    logger.error(f"Outflow watch: FOMO Telegram send failed for {tx_id}, will retry: {e}")
+        if tx_id in alerted:
             continue
         try:
             await asyncio.to_thread(send_card, LARK_OUTFLOW_WEBHOOK_URL, build_card(vault_label, tx), LARK_OUTFLOW_SECRET)
@@ -149,9 +204,10 @@ async def poll_outflows(sdk, state: dict) -> None:
         alerted[tx_id] = now_ms
         logger.info(f"Outflow watch: alerted {tx_id} ({vault_label}, {tx.get('amount')} {tx.get('assetId')})")
 
-    for tx_id, ts in list(alerted.items()):
-        if now_ms - ts > SEEN_RETENTION_MS:
-            del alerted[tx_id]
+    for seen in (alerted, fomo_sent):
+        for tx_id, ts in list(seen.items()):
+            if now_ms - ts > SEEN_RETENTION_MS:
+                del seen[tx_id]
     save_state(STATE_FILE, state)
 
 
@@ -165,6 +221,7 @@ def _cli() -> None:
     parser.add_argument("--all-destinations", action="store_true", help="dry-run: list every outflow, not just watched addresses")
     parser.add_argument("--test", action="store_true", help="send a sample card to Lark")
     parser.add_argument("--send", action="store_true", help="dry-run: also post a card for each listed outflow (no state change)")
+    parser.add_argument("--fomo-preview", action="store_true", help="dry-run: print the FOMO Telegram text for each outflow")
     args = parser.parse_args()
 
     if args.test:
@@ -192,6 +249,8 @@ def _cli() -> None:
         print(f"  {when:%d %b %H:%M} {vault_label:<14} {tx.get('operation', ''):<14} "
               f"{tx.get('amount')} {tx.get('assetId')} -> {short(tx.get('destinationAddress', ''))} "
               f"({(tx.get('destination') or {}).get('type', '')}) tx {short(tx.get('txHash', ''))}")
+        if args.fomo_preview:
+            print("    FOMO message:\n      " + (build_fomo_message(tx) or "(none: unknown vault)").replace("\n", "\n      "))
         if args.send:
             send_card(LARK_OUTFLOW_WEBHOOK_URL, build_card(vault_label, tx), LARK_OUTFLOW_SECRET)
             print("    -> sent to Lark")

@@ -30,6 +30,7 @@ import datetime
 import html
 import logging
 import os
+import re
 from decimal import Decimal
 
 import pytz
@@ -162,8 +163,7 @@ def render(day: datetime.date, data: dict, trk: dict, now: datetime.datetime,
     rs = trk.get("report_sent")
     L.append(f"[x] {rs} Report sent (minted.csv)" if rs else "[ ] Report (16:05)")
     for key, label, deadline in MANUAL_ITEMS:
-        t = trk["manual"].get(key)
-        L.append(f"[x] {t} {label}" if t else f"[ ] {label} (by {deadline})")
+        L.append(_manual_line(key, label, deadline, trk))
     L += ["", f"<i>Updated {now:%H:%M}</i>"]
     return "\n".join(L)
 
@@ -348,9 +348,29 @@ async def _redraw(bot, sdk, state: dict, chat_id: str, now: datetime.datetime) -
     if cached:
         data, red = cached
         await _show(bot, chat_id, trk, render(now.date(), data, trk, now, red, state.get("redemptions", {})), now.date())
+    elif trk.get("last_text") and trk.get("message_id"):
+        # No data in memory (just after a restart): patch the manual lines of the last message instead of
+        # re-reading Fireblocks (~30 s, and it stalled the button checker). Fixed 22 Dec 2026 after a tap
+        # looked slow and the 17:00 nudge still said "not sent".
+        await _show(bot, chat_id, trk, _patch_manual(trk["last_text"], trk) + f"\n<i>Updated {now:%H:%M}</i>", now.date())
     else:
         trk["last_text"] = ""
         await refresh(bot, sdk, state, chat_id, now)
+
+
+def _manual_line(key: str, label: str, deadline: str, trk: dict) -> str:
+    t = trk["manual"].get(key)
+    return f"[x] {t} {label}" if t else f"[ ] {label} (by {deadline})"
+
+
+def _patch_manual(body: str, trk: dict) -> str:
+    out = []
+    for line in body.split("\n"):
+        for key, label, deadline in MANUAL_ITEMS:
+            if line == f"[ ] {label} (by {deadline})" or re.fullmatch(rf"\[x\] \d\d:\d\d {re.escape(label)}", line):
+                line = _manual_line(key, label, deadline, trk)
+        out.append(line)
+    return "\n".join(out)
 
 
 async def _draft_callback(bot, sdk, state: dict, query, chat_id: str) -> bool:

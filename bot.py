@@ -198,12 +198,31 @@ async def poll_fireblocks(
     save_state(STATE_FILE, state)
 
 
+async def _chatid_command(bot: Bot, msg) -> None:
+    """/chatid in any chat the bot is in: DMs Daryl that chat's ID and any people mentioned in the message
+    (for FOMO_TG_CHAT_ID / FOMO_TG_MENTION). Never replies in the group itself. Other messages are ignored."""
+    if not REPORT_DM_CHAT_ID or not (msg.text or "").startswith("/chatid"):
+        return
+    if str(msg.from_user.id if msg.from_user else "") != str(REPORT_DM_CHAT_ID):
+        return
+    lines = [f"Chat: {msg.chat.title or msg.chat.type}", f"Chat ID: {msg.chat.id}"]
+    for ent in msg.entities or []:
+        if ent.type == "text_mention" and ent.user:
+            lines.append(f"Mention: {ent.user.full_name} -> FOMO_TG_MENTION=id:{ent.user.id}|{ent.user.first_name}")
+        elif ent.type == "mention":
+            lines.append(f"Mention: {msg.text[ent.offset:ent.offset + ent.length]} (username)")
+    try:
+        await bot.send_message(chat_id=REPORT_DM_CHAT_ID, text="\n".join(lines))
+    except TelegramError as e:
+        logger.error(f"/chatid reply failed: {e}")
+
+
 async def check_unacknowledged_polls(bot: Bot, state: dict, sdk=None) -> None:
     """The bot's only getUpdates reader: poll answers, and the daily tracker's buttons."""
     try:
         updates = await bot.get_updates(
             offset=state["update_offset"],
-            allowed_updates=["poll_answer", "callback_query"],
+            allowed_updates=["poll_answer", "callback_query", "message"],
         )
     except TelegramError as e:
         logger.error(f"Failed to fetch updates: {e}")
@@ -211,6 +230,9 @@ async def check_unacknowledged_polls(bot: Bot, state: dict, sdk=None) -> None:
 
     for update in updates:
         state["update_offset"] = update.update_id + 1
+        if update.message:
+            await _chatid_command(bot, update.message)
+            continue
         if update.callback_query and REPORT_DM_CHAT_ID:
             try:
                 await daily_tracker.handle_callback(bot, sdk, state, update.callback_query, REPORT_DM_CHAT_ID)
@@ -512,14 +534,17 @@ async def main():
     # Burn-request watch (rAI/rSTR/rAIX requestBurn reminders) retired 21 Dec 2026 (Daryl).
 
     if LARK_OUTFLOW_WEBHOOK_URL and OUTFLOW_DEST_ADDRESSES:
-        # Sweep window only: every minute 16:00-16:30 SGT, Mon-Fri (holidays not skipped).
+        # Every minute 16:00-16:45 SGT, Mon-Fri (holidays not skipped). Daryl, 22 Dec 2026: FOMO pushes are never
+        # before 16:00; the deadline is 16:30, so 16:45 leaves a buffer (was 16:00-16:30).
         scheduler.add_job(
             poll_outflows,
-            CronTrigger(day_of_week="mon-fri", hour=16, minute="0-30", timezone=sgt),
-            kwargs={"sdk": sdk, "state": state},
+            CronTrigger(day_of_week="mon-fri", hour=16, minute="0-45", timezone=sgt),
+            kwargs={"sdk": sdk, "state": state, "bot": bot},
             id="outflow_watch_poll",
         )
-        logger.info(f"Outflow watch: vaults {', '.join(OUTFLOW_VAULTS)} -> {len(OUTFLOW_DEST_ADDRESSES)} address(es), every minute 16:00-16:30 SGT Mon-Fri, Lark")
+        from outflow_watch import FOMO_TG_CHAT_ID
+        logger.info(f"Outflow watch: vaults {', '.join(OUTFLOW_VAULTS)} -> {len(OUTFLOW_DEST_ADDRESSES)} address(es), every minute 16:00-16:45 SGT Mon-Fri, Lark"
+                    + (f" + FOMO Telegram chat {FOMO_TG_CHAT_ID}" if FOMO_TG_CHAT_ID else " (FOMO Telegram off: FOMO_TG_CHAT_ID not set)"))
     else:
         logger.info("Outflow watch disabled — LARK_OUTFLOW_WEBHOOK_URL or OUTFLOW_DEST_ADDRESSES not set")
 

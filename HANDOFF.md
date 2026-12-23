@@ -1,5 +1,9 @@
 # Handoff: bAI/bAIX Ascent daily report
 
+> **Pending (Daryl, 22 Dec 2026: "next time"):** `RAIX_REDEMPTION_ASSET_ID` is not set on Railway, so the 16:00 daily check logs "skipping rAIX redemption vault" and never checks it. Set it (plus `RAIX_REDEMPTION_VAULT_ID` / contract if missing) on the `worker` service.
+>
+> **22 Dec 2026, later:** the daily tracker (`daily_tracker.py`) gained an AI/AIX redemption section (`redemptions.py`, read from the fund contracts) and Nathan drafts; bot state now lives on the Railway volume `/data`. A tap on a tracker button now updates the message instantly from the last text shown (it used to re-read Fireblocks, ~30 s, when the bot had just restarted; on 22 Dec a "May emailed Ascent" tap looked slow and the 17:00 nudge still said "not sent", likely because the tap landed during the 16:50 deploy).
+
 > **21 Dec 2026 update.** The report now lists console **mint batches** (vault 32/36 mint calls, joined to sweeps by request ID), not sweeps by sweep time, so it matches the console. Also that day: the 5-minute poll and the burn watch were retired, the daily check moved to Sun-Fri 16:00, and the sweep reminder now runs every 5 min 16:00-16:25 over rAI/rAIX/AI/AIX. Current behaviour is in `CLAUDE.md`. The notes below are the 10-15 Dec history. Item 3 (holidays) is closed: Daryl wants every job to keep running on holidays. Item 4 (console reconciliation) is closed by the mint-batch report. Item 5 (log level) is done: INFO.
 
 **Date:** 10 to 11 Dec 2026
