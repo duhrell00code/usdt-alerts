@@ -16,7 +16,7 @@ Ticks itself from Fireblocks (every 5 min, 09:00-17:55 SGT):
     contracts, due dates, vault 30/34 vs estimated USDT owed, settled today.
 Ticked by a button: "Doc + CSV to May" and "May emailed Ascent".
 
-Nudges (each once a day): 10:00 redemptions due/overdue, 11:00 mint, 15:50 FOMO heads-up,
+Nudges (each once a day): 10:00 redemptions due/overdue, 12:00 mint, 15:50 FOMO heads-up,
 16:20 FOMO not pushed, 16:30 FOMO missed / May not sent, 17:00 Ascent email not confirmed.
 A new redemption request gets its own DM: a ready-to-copy draft for Nathan with
 "Sent to Nathan" / "Not needed" buttons (Daryl decides whether to forward it).
@@ -123,7 +123,7 @@ def render(day: datetime.date, data: dict, trk: dict, now: datetime.datetime,
     e = html.escape
     L = [f"<b>{day:%a %d %b} - AI/AIX daily close</b>", ""]
 
-    L.append("<b>Mint</b> (by 11:00)")
+    L.append("<b>Mint</b> (by 12:00)")
     for product, p in data["products"].items():
         cls = CLASS[product]
         for b in p["batches"]:
@@ -185,11 +185,11 @@ def nudges(now: datetime.datetime, data: dict, trk: dict, red: dict | None = Non
             out.append(("red_1000", msg))
     left = {CLASS[p]: data["balances"][p] for p, _ in RECEIVING_VAULTS if data["balances"][p] >= CLEARED_USDT}
     left_txt = ", ".join(f"{c} {b:,.2f}" for c, b in left.items())
-    if hm >= "11:00":
+    if hm >= "12:00":
         waiting = [CLASS[p] for p, d in data["products"].items()
                    if not d["batches"] and any(u["time"] < d["day_start"] for u in d["unminted"])]
         if waiting:
-            out.append(("mint_1100", f"11:00: no mint batch yet for {', '.join(waiting)}. Check with Maker B."))
+            out.append(("mint_1100", f"12:00: no mint batch yet for {', '.join(waiting)}. Check with Maker B."))
     if hm >= "15:50" and left:
         out.append(("fomo_1550", f"FOMO push due by 16:30: {left_txt} USDT."))
     if hm >= "16:20" and left:
